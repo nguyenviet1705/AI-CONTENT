@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import atexit
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -9,12 +11,97 @@ import os
 from pathlib import Path
 import shutil
 import socket
-from typing import Any, Dict, Iterable, List, Optional
+import threading
+import time
+from typing import Any, Dict, Iterable, Iterator, List, Optional
 import uuid
+import weakref
 
 from .colab_env import MediaValidationError, _infer_media_kind, validate_media
 
 SCHEMA_VERSION = 2
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_path_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _checkpoint_commit_lock(ckpt_path: Path, timeout_sec: float = 15.0) -> Iterator[None]:
+    """Khóa commit ngắn hạn (cross-thread + cross-process trên FS cục bộ) bao trọn read-check-replace của _save()."""
+    thread_lock = _get_path_lock(ckpt_path)
+    if not thread_lock.acquire(timeout=timeout_sec):
+        raise ConcurrentCheckpointError(
+            f"Quá thời gian chờ khóa commit nội tiến trình cho '{ckpt_path.name}'."
+        )
+    lock_file = ckpt_path.parent / f".{ckpt_path.name}.commit.lock"
+    fh = None
+    os_locked = False
+    try:
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fh = open(lock_file, "a+b")
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"0")
+                fh.flush()
+            fh.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                deadline = time.monotonic() + timeout_sec
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        os_locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise ConcurrentCheckpointError(
+                                f"Quá thời gian chờ khóa commit OS cho '{ckpt_path.name}'."
+                            )
+                        time.sleep(0.01)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                os_locked = True
+        except ConcurrentCheckpointError:
+            raise
+        except OSError:
+            # Một số filesystem mạng không hỗ trợ flock; vẫn giữ thread_lock + kiểm revision nguyên tử
+            os_locked = False
+        yield
+    finally:
+        if fh is not None:
+            try:
+                if os_locked:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+        thread_lock.release()
 
 
 class JobLockedError(RuntimeError):
@@ -23,6 +110,10 @@ class JobLockedError(RuntimeError):
 
 class ConcurrentCheckpointError(RuntimeError):
     """Phát hiện file checkpoint trên đĩa đã bị phiên khác cập nhật kể từ lần đọc gần nhất."""
+
+
+class StaleTranslationError(RuntimeError):
+    """Video nguồn hoặc transcript ASR đã thay đổi nhưng bản dịch/lồng tiếng vẫn thuộc nguồn cũ."""
 
 
 def hash_file(path: str | Path) -> str:
@@ -71,6 +162,36 @@ class JobWriterLock:
         self.token = uuid.uuid4().hex
         self._acquired = False
 
+    @classmethod
+    def read_lock_info(cls, job_dir: str | Path, lock_name: str = ".job.lock") -> Optional[Dict[str, Any]]:
+        lock_path = Path(job_dir) / lock_name
+        if not lock_path.exists():
+            return None
+        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {"raw": raw}
+        except Exception:
+            return {"raw": raw}
+
+    @classmethod
+    def clear_stale_lock(
+        cls,
+        job_dir: str | Path,
+        lock_name: str = ".job.lock",
+        confirm: bool = False,
+    ) -> bool:
+        """Gỡ khóa thủ công sau khi người dùng xác nhận phiên cũ đã dừng hẳn (KHÔNG tự thu hồi theo TTL)."""
+        if not confirm:
+            raise ValueError("clear_stale_lock() yêu cầu confirm=True để xác nhận gỡ khóa thủ công.")
+        lock_path = Path(job_dir) / lock_name
+        if not lock_path.exists():
+            return False
+        holder = cls.read_lock_info(job_dir, lock_name=lock_name)
+        print(f"[LOCK] Đang gỡ khóa thủ công {lock_path} (holder cũ: {holder}).")
+        lock_path.unlink(missing_ok=True)
+        return True
+
     def acquire(self) -> "JobWriterLock":
         self.job_dir.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
@@ -92,7 +213,8 @@ class JobWriterLock:
                 pass
             raise JobLockedError(
                 f"Job '{self.job_dir.name}' đang có writer khác hoạt động ({self.lock_path.name}: {holder}). "
-                f"Chỉ chạy 1 phiên mỗi job; nếu chắc chắn phiên cũ đã dừng hẳn, hãy xóa thủ công {self.lock_path}."
+                f"Chỉ chạy 1 phiên mỗi job; nếu chắc chắn phiên cũ đã dừng hẳn, hãy bật FORCE_UNLOCK_JOB=True "
+                f"hoặc xóa thủ công {self.lock_path}."
             ) from exc
         try:
             os.write(fd, payload)
@@ -138,22 +260,106 @@ def _is_valid_shape(data: Any) -> bool:
     )
 
 
+def _is_non_bool_nonneg_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_valid_v2_outputs(outputs: Any) -> bool:
+    if not isinstance(outputs, list):
+        return False
+    for entry in outputs:
+        if not isinstance(entry, dict):
+            return False
+        path_val = entry.get("path")
+        sha_val = entry.get("sha256")
+        size_val = entry.get("size")
+        if not isinstance(path_val, str) or not path_val.strip():
+            return False
+        if not isinstance(sha_val, str):
+            return False
+        if not _is_non_bool_nonneg_int(size_val):
+            return False
+    return True
+
+
+def _is_valid_v2_state(data: Any) -> bool:
+    if not _is_valid_shape(data):
+        return False
+    if data.get("schema_version") != SCHEMA_VERSION:
+        return False
+    if not _is_non_bool_nonneg_int(data.get("revision")):
+        return False
+    for step_k, step_v in data["steps"].items():
+        if not isinstance(step_k, str) or not isinstance(step_v, dict):
+            return False
+        if not _is_valid_v2_outputs(step_v.get("outputs", [])):
+            return False
+    return True
+
+
+def _release_lock_ref(lock_ref: "weakref.ref[JobWriterLock]") -> None:
+    lock = lock_ref()
+    if lock is not None:
+        try:
+            lock.release()
+        except Exception:
+            pass
+
+
 class JobCheckpoint:
     """Lưu trạng thái từng bước (Schema v2) với fingerprint, digest artifact và chống mất cập nhật."""
 
-    def __init__(self, job_dir: str | Path, filename: str = "checkpoint.json") -> None:
+    def __init__(
+        self,
+        job_dir: str | Path,
+        filename: str = "checkpoint.json",
+        claim_writer: bool = False,
+        force_unlock: bool = False,
+        writer_lock: Optional[JobWriterLock] = None,
+        lock_name: str = ".job.lock",
+    ) -> None:
         self.job_dir = Path(job_dir)
         self.job_dir.mkdir(parents=True, exist_ok=True)
         self.path = self.job_dir / filename
+        self._lock_name = lock_name
+        self._writer_lock: Optional[JobWriterLock] = writer_lock
+        self._owns_writer_lock: bool = False
+
+        if claim_writer:
+            if force_unlock:
+                JobWriterLock.clear_stale_lock(self.job_dir, lock_name=lock_name, confirm=True)
+            lock = JobWriterLock(self.job_dir, lock_name=lock_name)
+            lock.acquire()
+            self._writer_lock = lock
+            self._owns_writer_lock = True
+            atexit.register(_release_lock_ref, weakref.ref(lock))
+
         self._loaded_revision: int = 0
         self.state: Dict[str, Any] = self._load()
 
-    def _backup_file(self, suffix_tag: str) -> Optional[Path]:
+    @property
+    def has_writer_lock(self) -> bool:
+        return self._writer_lock is not None and self._writer_lock._acquired
+
+    def release_lock(self) -> None:
+        """Giải phóng khóa writer của job này (an toàn khi gọi nhiều lần)."""
+        if self._owns_writer_lock and self._writer_lock is not None:
+            self._writer_lock.release()
+            self._owns_writer_lock = False
+
+    def __enter__(self) -> "JobCheckpoint":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release_lock()
+
+    def _quarantine_corrupt_file(self, suffix_tag: str = "corrupt") -> Optional[Path]:
+        """Di chuyển file checkpoint hỏng sang bản sao lưu .corrupt.* để đĩa sạch và không kẹt revision cũ."""
         if not self.path.exists():
             return None
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        dest = self.job_dir / f"{self.path.name}.{suffix_tag}.{ts}"
-        shutil.copy2(self.path, dest)
+        dest = self.job_dir / f"{self.path.name}.{suffix_tag}.{ts}_{uuid.uuid4().hex[:6]}"
+        os.replace(self.path, dest)
         return dest
 
     def _load(self) -> Dict[str, Any]:
@@ -164,14 +370,14 @@ class JobCheckpoint:
             with open(self.path, "r", encoding="utf-8") as f:
                 data = json.load(f)
         except Exception as exc:
-            bak = self._backup_file("corrupt")
-            print(f"[CHECKPOINT] Cảnh báo file JSON hỏng ({exc}); đã sao lưu -> {bak.name if bak else 'N/A'} và khởi tạo mới.")
+            bak = self._quarantine_corrupt_file("corrupt")
+            print(f"[CHECKPOINT] Cảnh báo file JSON hỏng ({exc}); đã cách ly -> {bak.name if bak else 'N/A'} và khởi tạo mới.")
             self._loaded_revision = 0
             return _empty_v2_state()
 
         if not _is_valid_shape(data):
-            bak = self._backup_file("corrupt")
-            print(f"[CHECKPOINT] Cảnh báo cấu trúc checkpoint không hợp lệ; đã sao lưu -> {bak.name if bak else 'N/A'} và khởi tạo mới.")
+            bak = self._quarantine_corrupt_file("corrupt")
+            print(f"[CHECKPOINT] Cảnh báo cấu trúc checkpoint không hợp lệ; đã cách ly -> {bak.name if bak else 'N/A'} và khởi tạo mới.")
             self._loaded_revision = 0
             return _empty_v2_state()
 
@@ -200,10 +406,16 @@ class JobCheckpoint:
             self._loaded_revision = 0
             return migrated
 
-        rev = data.get("revision", 0)
-        if not isinstance(rev, int) or rev < 0:
-            rev = 0
-        self._loaded_revision = rev
+        if not _is_valid_v2_state(data):
+            bak = self._quarantine_corrupt_file("corrupt")
+            print(
+                f"[CHECKPOINT] Cảnh báo schema v2 lỗi trường nội bộ (revision âm hoặc outputs hỏng); "
+                f"đã cách ly -> {bak.name if bak else 'N/A'} và khởi tạo mới."
+            )
+            self._loaded_revision = 0
+            return _empty_v2_state()
+
+        self._loaded_revision = int(data["revision"])
         return data
 
     def _read_disk_revision(self) -> Optional[int]:
@@ -215,33 +427,47 @@ class JobCheckpoint:
             return None
         if not _is_valid_shape(data) or data.get("schema_version") != SCHEMA_VERSION:
             return 0
-        rev = data.get("revision", 0)
-        return rev if isinstance(rev, int) else None
+        if not _is_valid_v2_state(data):
+            return None
+        return int(data["revision"])
+
+    def _assert_writer_authorized(self) -> None:
+        lock_path = self.job_dir / self._lock_name
+        if not lock_path.exists():
+            return
+        raw = lock_path.read_text(encoding="utf-8", errors="replace")
+        if self._writer_lock is None or not self._writer_lock._acquired or self._writer_lock.token not in raw:
+            raise JobLockedError(
+                f"Từ chối ghi checkpoint '{self.path.name}': job '{self.job_dir.name}' đang bị khóa bởi writer khác "
+                f"({self._lock_name}: {raw.strip()})."
+            )
 
     def _save(self) -> None:
-        disk_rev = self._read_disk_revision()
-        if disk_rev is not None and disk_rev != self._loaded_revision:
-            raise ConcurrentCheckpointError(
-                f"Xung đột ghi checkpoint '{self.path.name}': bản trên đĩa có revision={disk_rev}, "
-                f"khác với snapshot phiên này (revision={self._loaded_revision}). "
-                f"Hủy ghi để bảo toàn cập nhật từ phiên kia."
-            )
-        next_rev = self._loaded_revision + 1
-        self.state["schema_version"] = SCHEMA_VERSION
-        self.state["revision"] = next_rev
-        self.state["updated_at"] = datetime.now(timezone.utc).isoformat()
+        with _checkpoint_commit_lock(self.path):
+            self._assert_writer_authorized()
+            disk_rev = self._read_disk_revision()
+            if disk_rev is not None and disk_rev != self._loaded_revision:
+                raise ConcurrentCheckpointError(
+                    f"Xung đột ghi checkpoint '{self.path.name}': bản trên đĩa có revision={disk_rev}, "
+                    f"khác với snapshot phiên này (revision={self._loaded_revision}). "
+                    f"Hủy ghi để bảo toàn cập nhật từ phiên kia."
+                )
+            next_rev = self._loaded_revision + 1
+            self.state["schema_version"] = SCHEMA_VERSION
+            self.state["revision"] = next_rev
+            self.state["updated_at"] = datetime.now(timezone.utc).isoformat()
 
-        tmp = self.job_dir / f".{self.path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.state, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.path)
-            self._loaded_revision = next_rev
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
+            tmp = self.job_dir / f".{self.path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.state, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self.path)
+                self._loaded_revision = next_rev
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
 
     def _rel_path_str(self, fpath: str | Path) -> str:
         p = Path(fpath)
@@ -282,19 +508,26 @@ class JobCheckpoint:
 
         recorded_map: Dict[str, Dict[str, Any]] = {}
         for entry in recorded_outputs:
-            if not isinstance(entry, dict) or "path" not in entry or "sha256" not in entry:
+            if not isinstance(entry, dict):
                 return False
-            p = self._resolve_recorded_path(entry["path"])
+            path_val = entry.get("path")
+            sha_val = entry.get("sha256")
+            size_val = entry.get("size")
+            if not isinstance(path_val, str) or not path_val.strip() or not isinstance(sha_val, str):
+                return False
+            if not _is_non_bool_nonneg_int(size_val):
+                return False
+            p = self._resolve_recorded_path(path_val)
             if not p.exists() or not p.is_file():
-                print(f"[CHECKPOINT] Cache miss '{step_name}': thiếu artifact '{entry['path']}'.")
+                print(f"[CHECKPOINT] Cache miss '{step_name}': thiếu artifact '{path_val}'.")
                 return False
             actual_size = p.stat().st_size
-            if actual_size != entry.get("size"):
-                print(f"[CHECKPOINT] Cache miss '{step_name}': thay đổi kích thước '{entry['path']}'.")
+            if actual_size != size_val:
+                print(f"[CHECKPOINT] Cache miss '{step_name}': thay đổi kích thước '{path_val}'.")
                 return False
             actual_sha = hash_file(p)
-            if actual_sha != entry.get("sha256"):
-                print(f"[CHECKPOINT] Cache miss '{step_name}': thay đổi nội dung (SHA-256) '{entry['path']}'.")
+            if actual_sha != sha_val:
+                print(f"[CHECKPOINT] Cache miss '{step_name}': thay đổi nội dung (SHA-256) '{path_val}'.")
                 return False
             try:
                 validate_media(p, kind=entry.get("kind", "auto"))
@@ -310,7 +543,6 @@ class JobCheckpoint:
                     p = self.job_dir / p
                 resolved = str(p.resolve())
                 if resolved not in recorded_map:
-                    # Cho phép trường hợp danh sách verify có file chưa ghi trong record -> coi là miss
                     print(f"[CHECKPOINT] Cache miss '{step_name}': thiếu file yêu cầu '{p.name}' trong record.")
                     return False
 

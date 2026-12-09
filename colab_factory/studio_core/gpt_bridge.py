@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .checkpoint import JobCheckpoint, StaleTranslationError, hash_file
 from .script_parser import fmt_srt_time, parse_srt
 
 
@@ -190,6 +191,8 @@ def export_remake_translation_prompts(
     """Xuất các file prompt dịch Trung -> Việt (Chế độ A Remake sâu) gửi ChatGPT Web."""
     pdir = Path(out_dir) / "prompts_for_gpt"
     pdir.mkdir(parents=True, exist_ok=True)
+    for stale_prompt in pdir.glob("PROMPT_DICH_PART_*.txt"):
+        stale_prompt.unlink(missing_ok=True)
     paths: List[Path] = []
 
     mode_instruction = (
@@ -252,3 +255,72 @@ def load_translated_segments(path_or_dir: str | Path) -> List[Dict[str, Any]]:
         data = json.loads(cleaned)
         return data if isinstance(data, list) else data.get("segments", [])
     return parse_srt(raw)
+
+
+def check_remake_translation_lineage(
+    ckpt: JobCheckpoint,
+    src_video: str | Path,
+    zh_json: str | Path,
+    translations_fp: str,
+    confirm_rebind: bool = False,
+) -> str:
+    """Xác minh bản dịch tiếng Việt tương thích với transcript ASR mới nhất của video nguồn (R02).
+
+    Trả về transcript_sha256 hiện tại ('NO_ASR' nếu workflow không dùng Bước 1 ASR).
+    """
+    src_path = Path(src_video)
+    zh_path = Path(zh_json)
+    cur_src_sha = hash_file(src_path)
+    cur_tr_sha = hash_file(zh_path) if zh_path.exists() else "NO_ASR"
+
+    asr_src_sha = ckpt.get_meta("asr_source_sha256")
+    if asr_src_sha and cur_src_sha != asr_src_sha and not confirm_rebind:
+        raise StaleTranslationError(
+            f"Video nguồn '{src_path.name}' đã thay đổi sau Bước 1 (ASR). "
+            f"Hãy chạy lại Bước 1 để tách lại transcript tiếng Trung (hoặc bật CONFIRM_REBIND_TRANSLATION=True nếu cố ý giữ bản dịch cũ)."
+        )
+
+    prev_lineage = ckpt.get_meta("dub_lineage")
+    if isinstance(prev_lineage, dict) and cur_tr_sha != "NO_ASR":
+        prev_tr = prev_lineage.get("transcript_sha256")
+        prev_tfp = prev_lineage.get("translations_fp")
+        if (
+            prev_tr not in (None, "", "NO_ASR")
+            and cur_tr_sha != prev_tr
+            and translations_fp == prev_tfp
+            and not confirm_rebind
+        ):
+            raise StaleTranslationError(
+                "Transcript tiếng Trung (step1_transcript_zh.json) đã thay đổi nhưng file dịch tiếng Việt "
+                "(translated_vi.srt) vẫn là bản cũ! Hãy dịch lại từ prompts_for_gpt rồi cập nhật translated_vi.srt "
+                "(hoặc bật CONFIRM_REBIND_TRANSLATION=True nếu bạn cố ý ghép bản dịch cũ với video mới)."
+            )
+
+    return cur_tr_sha
+
+
+def verify_remake_dub_lineage(
+    ckpt: JobCheckpoint,
+    src_video: str | Path,
+    zh_json: str | Path,
+    confirm_rebind: bool = False,
+) -> None:
+    """Chặn Bước 3 (Remake MP4) ghép nhầm track lồng tiếng cũ vào video có transcript ASR mới (R02)."""
+    src_path = Path(src_video)
+    zh_path = Path(zh_json)
+    asr_src_sha = ckpt.get_meta("asr_source_sha256")
+    if asr_src_sha and hash_file(src_path) != asr_src_sha and not confirm_rebind:
+        raise StaleTranslationError(
+            f"Video nguồn '{src_path.name}' đã thay đổi sau Bước 1 (ASR). "
+            f"Hãy chạy lại Bước 1 và Bước 2 trước khi xuất video Remake."
+        )
+
+    if zh_path.exists():
+        cur_tr_sha = hash_file(zh_path)
+        dub_lineage = ckpt.get_meta("dub_lineage")
+        dub_tr_sha = dub_lineage.get("transcript_sha256") if isinstance(dub_lineage, dict) else None
+        if dub_tr_sha != cur_tr_sha:
+            raise StaleTranslationError(
+                "Track lồng tiếng Việt hiện có (step2_dubbed_voice.wav) không khớp với transcript mới nhất "
+                "(step1_transcript_zh.json). Hãy cập nhật translated_vi.srt và chạy lại Bước 2 trước khi chạy Bước 3."
+            )

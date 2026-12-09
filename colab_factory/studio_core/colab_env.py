@@ -230,45 +230,100 @@ def _infer_media_kind(path: Path) -> str:
     return "file"
 
 
-def _validate_wav_structure(path: Path) -> Dict[str, Any]:
-    """Kiểm tra chặt WAV gồm RIFF/data chunk size so với kích thước thật + đọc mẫu cuối để bắt WAV cắt đuôi."""
-    import soundfile as sf
-
-    file_size = path.stat().st_size
+def _validate_wav_stream(f, file_size: int, path: Path) -> Optional[Dict[str, Any]]:
+    """Kiểm tra RIFF/fmt/data/byte cuối trên stream đang mở; trả None nếu là biến thể RF64/nén cần soundfile."""
     if file_size < 44:
         raise MediaValidationError(path, "wav", f"Kích thước quá nhỏ ({file_size} bytes)")
+    f.seek(0)
+    header = f.read(12)
+    if len(header) < 12 or header[:4] not in (b"RIFF", b"RF64") or header[8:12] != b"WAVE":
+        raise MediaValidationError(path, "wav", "Thiếu header RIFF/WAVE hợp lệ")
+    if header[:4] == b"RF64":
+        return None
 
-    with open(path, "rb") as f:
-        header = f.read(12)
-        if len(header) < 12 or header[:4] not in (b"RIFF", b"RF64") or header[8:12] != b"WAVE":
-            raise MediaValidationError(path, "wav", "Thiếu header RIFF/WAVE hợp lệ")
-        if header[:4] == b"RIFF":
-            riff_size = struct.unpack("<I", header[4:8])[0]
-            expected_total = riff_size + 8
-            if file_size < expected_total:
+    riff_size = struct.unpack("<I", header[4:8])[0]
+    expected_total = riff_size + 8
+    if file_size < expected_total:
+        raise MediaValidationError(
+            path, "wav", f"WAV bị cắt đuôi (thực tế {file_size}B < khai báo RIFF {expected_total}B)"
+        )
+
+    audio_fmt: Optional[int] = None
+    channels = 0
+    sr = 0
+    block_align = 0
+    data_start = -1
+    data_size = 0
+
+    pos = 12
+    while pos + 8 <= file_size:
+        f.seek(pos)
+        ch_hdr = f.read(8)
+        if len(ch_hdr) < 8:
+            break
+        ch_id = ch_hdr[:4]
+        ch_size = struct.unpack("<I", ch_hdr[4:8])[0]
+        payload_start = pos + 8
+        if ch_id == b"fmt ":
+            if ch_size < 16 or payload_start + 16 > file_size:
+                raise MediaValidationError(path, "wav", f"Chunk fmt không hợp lệ ({ch_size}B)")
+            fmt_bytes = f.read(16)
+            audio_fmt, channels, sr, _byte_rate, block_align, _bits = struct.unpack("<HHIIHH", fmt_bytes)
+        elif ch_id == b"data":
+            if payload_start + ch_size > file_size:
                 raise MediaValidationError(
-                    path, "wav", f"WAV bị cắt đuôi (thực tế {file_size}B < khai báo RIFF {expected_total}B)"
+                    path, "wav", f"Chunk data WAV bị cắt đuôi (cần {payload_start + ch_size}B, chỉ có {file_size}B)"
                 )
-            # Duyệt các chunk để xác nhận chunk 'data' không bị cắt cụt
-            found_data = False
-            pos = 12
-            while pos + 8 <= file_size:
-                f.seek(pos)
-                ch_hdr = f.read(8)
-                if len(ch_hdr) < 8:
-                    break
-                ch_id = ch_hdr[:4]
-                ch_size = struct.unpack("<I", ch_hdr[4:8])[0]
-                if ch_id == b"data":
-                    found_data = True
-                    if pos + 8 + ch_size > file_size:
-                        raise MediaValidationError(
-                            path, "wav", f"Chunk data WAV bị cắt đuôi (cần {pos + 8 + ch_size}B, chỉ có {file_size}B)"
-                        )
-                    break
-                pos += 8 + ch_size + (ch_size & 1)
-            if not found_data:
-                raise MediaValidationError(path, "wav", "Không tìm thấy chunk data trong WAV")
+            data_start = payload_start
+            data_size = ch_size
+            if audio_fmt is not None:
+                break
+        step = 8 + ch_size + (ch_size & 1)
+        if step <= 8:
+            break
+        pos += step
+
+    if data_start < 0:
+        raise MediaValidationError(path, "wav", "Không tìm thấy chunk data trong WAV")
+    if audio_fmt is None:
+        raise MediaValidationError(path, "wav", "Không tìm thấy chunk fmt trong WAV")
+    if audio_fmt not in (1, 3):
+        return None
+
+    if channels <= 0 or sr <= 0 or block_align <= 0:
+        raise MediaValidationError(
+            path, "wav", f"Tham số fmt không hợp lệ (ch={channels}, sr={sr}, align={block_align})"
+        )
+    if data_size < block_align or (data_size % block_align) != 0:
+        raise MediaValidationError(
+            path, "wav", f"Kích thước chunk data ({data_size}B) không khớp block_align={block_align}"
+        )
+    frames = data_size // block_align
+    if frames <= 0:
+        raise MediaValidationError(path, "wav", f"frames={frames}, samplerate={sr}")
+    tail_bytes = min(data_size, 1024 * block_align)
+    f.seek(data_start + data_size - tail_bytes)
+    tail = f.read(tail_bytes)
+    if len(tail) < tail_bytes:
+        raise MediaValidationError(path, "wav", f"Không đọc đủ byte cuối WAV ({len(tail)}/{tail_bytes})")
+    return {
+        "kind": "wav",
+        "duration": frames / float(sr),
+        "frames": frames,
+        "samplerate": sr,
+        "channels": channels,
+    }
+
+
+def _validate_wav_structure(path: Path) -> Dict[str, Any]:
+    """Kiểm tra chặt WAV gồm RIFF/fmt/data chunk size so với kích thước thật + đọc byte PCM cuối (0 ffprobe)."""
+    file_size = path.stat().st_size
+    with open(path, "rb") as f:
+        info = _validate_wav_stream(f, file_size, path)
+    if info is not None:
+        return info
+
+    import soundfile as sf
 
     try:
         with sf.SoundFile(str(path)) as sf_obj:
@@ -286,8 +341,137 @@ def _validate_wav_structure(path: Path) -> Dict[str, Any]:
         raise
     except Exception as exc:
         raise MediaValidationError(path, "wav", f"soundfile không đọc được: {exc}") from exc
-
     return {"kind": "wav", "duration": frames / float(sr), "frames": frames, "samplerate": sr, "channels": channels}
+
+
+def write_pcm16_wav_atomic(
+    final_path: str | Path,
+    pcm_bytes: bytes,
+    sr: int = 48000,
+    channels: int = 1,
+) -> Path:
+    """Ghi WAV PCM_16 vào file staging theo attempt, xác thực RIFF/fmt/data/tail ngay trên handle rồi os.replace."""
+    target = Path(final_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data_size = len(pcm_bytes)
+    block_align = channels * 2
+    if data_size < block_align or (data_size % block_align) != 0 or data_size + 36 > 0xFFFFFFFF:
+        raise MediaValidationError(target, "wav", f"Dữ liệu PCM_16 không hợp lệ ({data_size}B)")
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        channels,
+        sr,
+        sr * block_align,
+        block_align,
+        16,
+        b"data",
+        data_size,
+    )
+    attempt_id = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    staging = target.parent / f".staging_{target.stem}_{attempt_id}{target.suffix}"
+    try:
+        with open(staging, "w+b") as fh:
+            fh.write(header)
+            fh.write(pcm_bytes)
+            fh.flush()
+            fh.seek(0, os.SEEK_END)
+            written_size = fh.tell()
+            info = _validate_wav_stream(fh, written_size, staging)
+            if info is None:
+                raise MediaValidationError(staging, "wav", "Xác thực WAV PCM_16 thất bại")
+        os.replace(staging, target)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+    finally:
+        if staging.exists():
+            staging.unlink(missing_ok=True)
+    return target
+
+
+def _validate_mp4_boxes(path: Path) -> None:
+    """Duyệt các top-level box ISO-BMFF (ftyp/moov/mdat) để bắt ngay MP4 bị cắt đuôi (<1 ms)."""
+    size = path.stat().st_size
+    if size < 16:
+        raise MediaValidationError(path, "mp4", f"Kích thước quá nhỏ ({size} bytes)")
+    with open(path, "rb") as f:
+        head = f.read(8)
+        if len(head) < 8:
+            raise MediaValidationError(path, "mp4", "Thiếu header box MP4")
+        is_isobmff = head[4:8] == b"ftyp"
+        if not is_isobmff:
+            if path.suffix.lower() in {".mp4", ".mov", ".m4v", ".m4a"}:
+                raise MediaValidationError(path, "mp4", "Thiếu box 'ftyp' ISO-BMFF hợp lệ")
+            return
+        pos = 0
+        seen: set[bytes] = set()
+        while pos < size:
+            if size - pos < 8:
+                raise MediaValidationError(
+                    path, "mp4", f"Header box ISO-BMFF bị cắt tại byte {pos}/{size}"
+                )
+            f.seek(pos)
+            hdr = f.read(8)
+            box_size, box_type = struct.unpack(">I4s", hdr)
+            hdr_len = 8
+            if box_size == 1:
+                if size - pos < 16:
+                    raise MediaValidationError(
+                        path, "mp4", f"Header box 64-bit bị cắt tại byte {pos}/{size}"
+                    )
+                box_size = struct.unpack(">Q", f.read(8))[0]
+                hdr_len = 16
+            elif box_size == 0:
+                box_size = size - pos
+            if box_size < hdr_len:
+                raise MediaValidationError(
+                    path, "mp4", f"Kích thước box {box_type!r} không hợp lệ ({box_size}B) tại {pos}"
+                )
+            if pos + box_size > size:
+                raise MediaValidationError(
+                    path,
+                    "mp4",
+                    f"Box {box_type!r} vượt quá EOF ({pos + box_size}B > {size}B) — file MP4 bị cắt đuôi",
+                )
+            seen.add(box_type)
+            pos += box_size
+    if b"moov" not in seen or b"mdat" not in seen:
+        raise MediaValidationError(
+            path,
+            "mp4",
+            f"Thiếu box bắt buộc moov/mdat (hiện có: {sorted(b.decode('latin1') for b in seen)})",
+        )
+
+
+def _run_mp4_ffmpeg_check(path: Path, args: list[str], label: str) -> None:
+    """Chạy kiểm tra demux/decode FFmpeg chặt với -v error -xerror cho MP4."""
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-xerror", *args, "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0 or proc.stderr.strip():
+        tail = "\n".join(proc.stderr.splitlines()[-15:])
+        raise MediaValidationError(path, "mp4", f"{label} lỗi (code {proc.returncode}): {tail}")
+
+
+def fast_wav_duration(media_path: str | Path, strict: bool = True) -> float:
+    """Đo thời lượng thực (giây) của file WAV trực tiếp bằng cấu trúc RIFF + soundfile (0 lần gọi ffprobe)."""
+    p = Path(media_path)
+    if strict:
+        return float(_validate_wav_structure(p)["duration"])
+    try:
+        return float(_validate_wav_structure(p)["duration"])
+    except Exception:
+        return 0.0
 
 
 def validate_media(
@@ -296,6 +480,7 @@ def validate_media(
     expect_video: bool = True,
     expect_audio: bool = True,
     full_decode: bool = False,
+    use_ffprobe: bool = False,
 ) -> Dict[str, Any]:
     """Xác thực hợp đồng media theo định dạng (WAV/MP4/Image/JSON/File) tại ranh giới publish hoặc resume."""
     p = Path(media_path)
@@ -308,10 +493,11 @@ def validate_media(
 
     if resolved_kind == "wav":
         info = _validate_wav_structure(p)
-        probe = probe_media(p, strict=True)
-        audio_streams = [s for s in probe.get("streams", []) if s.get("codec_type") == "audio"]
-        if not audio_streams:
-            raise MediaValidationError(p, "wav", "ffprobe không thấy audio stream")
+        if use_ffprobe:
+            probe = probe_media(p, strict=True)
+            audio_streams = [s for s in probe.get("streams", []) if s.get("codec_type") == "audio"]
+            if not audio_streams:
+                raise MediaValidationError(p, "wav", "ffprobe không thấy audio stream")
         return info
 
     if resolved_kind == "audio":
@@ -337,6 +523,7 @@ def validate_media(
             raise MediaValidationError(p, "image", f"Không decode được ảnh: {exc}") from exc
 
     if resolved_kind == "mp4":
+        _validate_mp4_boxes(p)
         probe = probe_media(p, strict=True)
         streams = probe.get("streams", [])
         v_streams = [s for s in streams if s.get("codec_type") == "video"]
@@ -352,14 +539,11 @@ def validate_media(
             h = int(v_streams[0].get("height") or 0)
             if w <= 0 or h <= 0:
                 raise MediaValidationError(p, "mp4", f"Kích thước video stream không hợp lệ: {w}x{h}")
-        if full_decode:
-            proc = subprocess.run(
-                ["ffmpeg", "-v", "error", "-xerror", "-i", str(p), "-f", "null", "-"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-            )
-            if proc.returncode != 0 or proc.stderr.strip():
-                tail = "\n".join(proc.stderr.splitlines()[-15:])
-                raise MediaValidationError(p, "mp4", f"Full decode lỗi (code {proc.returncode}): {tail}")
+        if full_decode or probe["duration"] <= 30.0:
+            _run_mp4_ffmpeg_check(p, ["-i", str(p)], "Full decode")
+        else:
+            _run_mp4_ffmpeg_check(p, ["-i", str(p), "-c", "copy"], "Demux packet check")
+            _run_mp4_ffmpeg_check(p, ["-sseof", "-5", "-i", str(p)], "Tail decode (-5s)")
         return {
             "kind": "mp4",
             "duration": probe["duration"],
@@ -385,6 +569,7 @@ def staged_output(
     expect_video: bool = True,
     expect_audio: bool = True,
     full_decode: bool = False,
+    use_ffprobe: bool = False,
 ) -> Iterator[Path]:
     """Ghi ra file staging cùng thư mục, cùng suffix, tên riêng theo attempt; kiểm media đạt mới os.replace."""
     target = Path(final_path)
@@ -399,6 +584,7 @@ def staged_output(
             expect_video=expect_video,
             expect_audio=expect_audio,
             full_decode=full_decode,
+            use_ffprobe=use_ffprobe,
         )
         os.replace(staging, target)
     except BaseException:
@@ -423,14 +609,17 @@ def attempt_temp_dir(parent_dir: str | Path, prefix: str = "attempt") -> Iterato
 
 
 def probe_duration(media_path: str | Path, strict: bool = False) -> float:
-    """Đo thời lượng thực (giây) của file audio/video bằng ffprobe."""
+    """Đo thời lượng thực (giây) của file audio/video (WAV dùng soundfile 0-ffprobe; định dạng khác dùng ffprobe)."""
+    p = Path(media_path)
+    if p.suffix.lower() == ".wav":
+        return fast_wav_duration(p, strict=strict)
     if strict:
-        return float(probe_media(media_path, strict=True)["duration"])
+        return float(probe_media(p, strict=True)["duration"])
     cmd = [
         "ffprobe", "-v", "error",
         "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1",
-        str(media_path),
+        str(p),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0 or not res.stdout.strip():

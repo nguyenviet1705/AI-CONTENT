@@ -91,11 +91,12 @@ class SDXLLightningGenerator:
         free_vram("SDXL-Lightning")
 
 
-def create_fallback_dark_bg(out_path: Path, accent_rgb: Tuple[int, int, int] = (28, 36, 48)) -> Path:
-    """Tạo ảnh nền tối nghệ thuật bằng Pillow (0 VRAM) nếu người dùng chọn bỏ qua SDXL."""
+_FALLBACK_REF_CACHE: Dict[Tuple[int, int, int], Tuple[str, object]] = {}
+
+
+def _render_fallback_dark_bg_image(accent_rgb: Tuple[int, int, int] = (28, 36, 48)):
     from PIL import Image, ImageDraw
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     w, h = 1280, 720
     img = Image.new("RGB", (w, h), (8, 10, 14))
     draw = ImageDraw.Draw(img)
@@ -104,6 +105,51 @@ def create_fallback_dark_bg(out_path: Path, accent_rgb: Tuple[int, int, int] = (
         t = 1.0 - (r / 650.0)
         col = tuple(int(8 + c * t * 0.85) for c in accent_rgb)
         draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=col)
+    return img
+
+
+def is_default_fallback_image(
+    path: str | Path,
+    accent_rgb: Tuple[int, int, int] = (28, 36, 48),
+) -> bool:
+    """Kiểm tra chính xác file ảnh có phải ảnh nền tối fallback mặc định (không phải ảnh thủ công) hay không."""
+    import hashlib
+    import io
+    from PIL import Image, ImageChops
+
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        return False
+
+    key = tuple(int(c) for c in accent_rgb)
+    cached = _FALLBACK_REF_CACHE.get(key)
+    if cached is None:
+        ref_img = _render_fallback_dark_bg_image(key)
+        buf = io.BytesIO()
+        ref_img.save(buf, format="PNG")
+        ref_sha = hashlib.sha256(buf.getvalue()).hexdigest()
+        _FALLBACK_REF_CACHE[key] = (ref_sha, ref_img)
+        cached = (ref_sha, ref_img)
+
+    ref_sha, ref_img = cached
+    h = hashlib.sha256(p.read_bytes()).hexdigest()
+    if h == ref_sha:
+        return True
+    try:
+        with Image.open(p) as img:
+            if img.size != ref_img.size:
+                return False
+            diff = ImageChops.difference(img.convert("RGB"), ref_img)
+            return diff.getbbox() is None
+    except Exception:
+        return False
+
+
+def create_fallback_dark_bg(out_path: Path, accent_rgb: Tuple[int, int, int] = (28, 36, 48)) -> Path:
+    """Tạo ảnh nền tối nghệ thuật bằng Pillow (0 VRAM) nếu người dùng chọn bỏ qua SDXL."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img = _render_fallback_dark_bg_image(accent_rgb=accent_rgb)
     with staged_output(out_path, kind="image") as staged_img:
         img.save(str(staged_img))
     return out_path

@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import subprocess
+import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
-from .colab_env import attempt_temp_dir, free_vram, probe_duration, run_ffmpeg, staged_output
+from .checkpoint import hash_file
+from .colab_env import (
+    MediaValidationError,
+    attempt_temp_dir,
+    fast_wav_duration,
+    free_vram,
+    run_ffmpeg,
+    staged_output,
+    validate_media,
+    write_pcm16_wav_atomic,
+)
 
 SAMPLE_RATE = 48000
 
@@ -69,6 +82,92 @@ def split_text_chunks(text: str, max_chars: int = 220) -> List[str]:
     return chunks
 
 
+def _load_wav_manifest(manifest_path: Path) -> Dict[str, Dict[str, Any]]:
+    if not manifest_path.exists():
+        return {}
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_wav_manifest(manifest_path: Path, data: Dict[str, Dict[str, Any]]) -> None:
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = manifest_path.parent / f".{manifest_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, manifest_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def prepare_verified_wav_cache(
+    paths: Iterable[str | Path],
+    manifest_path: str | Path,
+    force_rebuild: bool = False,
+) -> List[Path]:
+    """Kiểm toàn vẹn RIFF/PCM + digest manifest cho các chunk WAV trung gian trước khi tái sử dụng (R03).
+
+    Mọi chunk bị cắt đuôi, hỏng header hoặc sai SHA-256 sẽ bị xóa ngay trước khi TTS/FX chạy
+    để không phiên bản TTS thật hay mock nào có thể âm thầm dùng lại chunk hỏng.
+    Trả về danh sách các đường dẫn cần tạo mới (đang thiếu hoặc vừa bị hủy do hỏng).
+    """
+    mpath = Path(manifest_path)
+    manifest = {} if force_rebuild else _load_wav_manifest(mpath)
+    needs_rebuild: List[Path] = []
+    for raw_p in paths:
+        p = Path(raw_p)
+        if force_rebuild:
+            p.unlink(missing_ok=True)
+            needs_rebuild.append(p)
+            continue
+        if not p.exists():
+            needs_rebuild.append(p)
+            continue
+        try:
+            validate_media(p, kind="wav", use_ffprobe=False)
+        except MediaValidationError as exc:
+            print(f"[TTS-CACHE] Chunk trung gian hỏng '{p.name}' ({exc.reason}) -> xóa để tạo lại.")
+            p.unlink(missing_ok=True)
+            needs_rebuild.append(p)
+            continue
+        entry = manifest.get(p.name)
+        if isinstance(entry, dict):
+            expected_size = entry.get("size")
+            expected_sha = entry.get("sha256")
+            actual_size = p.stat().st_size
+            actual_sha = hash_file(p)
+            if actual_size != expected_size or actual_sha != expected_sha:
+                print(f"[TTS-CACHE] Chunk trung gian lệch digest '{p.name}' -> xóa để tạo lại.")
+                p.unlink(missing_ok=True)
+                needs_rebuild.append(p)
+                continue
+    return needs_rebuild
+
+
+def record_verified_wav_cache(
+    paths: Iterable[str | Path],
+    manifest_path: str | Path,
+) -> Dict[str, Dict[str, Any]]:
+    """Xác thực bắt buộc toàn bộ chunk WAV vừa tạo và lưu digest vào manifest nguyên tử (R03)."""
+    mpath = Path(manifest_path)
+    manifest = _load_wav_manifest(mpath)
+    for raw_p in paths:
+        p = Path(raw_p)
+        validate_media(p, kind="wav", use_ffprobe=False)
+        manifest[p.name] = {
+            "size": p.stat().st_size,
+            "sha256": hash_file(p),
+        }
+    _save_wav_manifest(mpath, manifest)
+    return manifest
+
+
 class VieNeuEngine:
     """Lớp bọc VieNeu-TTS v3 Turbo hỗ trợ Preset Voice, Zero-Shot Voice Clone và GPU Batch."""
 
@@ -120,9 +219,15 @@ class VieNeuEngine:
 
         pending: List[Tuple[str, Path]] = []
         for text, out_path in items:
+            out_path = Path(out_path)
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            if skip_existing and out_path.exists() and out_path.stat().st_size > 1000:
-                continue
+            if skip_existing and out_path.exists():
+                try:
+                    validate_media(out_path, kind="wav", use_ffprobe=False)
+                    continue
+                except MediaValidationError as exc:
+                    print(f"[TTS] Phát hiện chunk hỏng '{out_path.name}' ({exc.reason}) -> tổng hợp lại.")
+                    out_path.unlink(missing_ok=True)
             cleaned = normalize_vi_text(text)
             if cleaned:
                 pending.append((cleaned, out_path))
@@ -156,7 +261,8 @@ class VieNeuEngine:
 
             for (_, out_path), audio in zip(batch, audios):
                 arr = np.asarray(audio, dtype=np.float32)
-                sf.write(str(out_path), arr, SAMPLE_RATE, subtype="PCM_16")
+                with staged_output(out_path, kind="wav", use_ffprobe=False) as staged_wav:
+                    sf.write(str(staged_wav), arr, SAMPLE_RATE, subtype="PCM_16")
             done_cnt = min(start + len(batch), len(pending))
             print(f"  -> Đã lưu checkpoint TTS: {done_cnt}/{len(pending)} đoạn")
 
@@ -173,13 +279,9 @@ class VieNeuEngine:
 
 
 def make_silence_wav(out_path: Path, duration_sec: float, sr: int = SAMPLE_RATE) -> Path:
-    import soundfile as sf
-
     out_path = Path(out_path)
     n = max(1, int(round(duration_sec * sr)))
-    with staged_output(out_path, kind="wav") as staged_wav:
-        sf.write(str(staged_wav), np.zeros(n, dtype=np.float32), sr, subtype="PCM_16")
-    return out_path
+    return write_pcm16_wav_atomic(out_path, b"\x00\x00" * n, sr=sr, channels=1)
 
 
 def apply_voice_fx(
@@ -192,6 +294,8 @@ def apply_voice_fx(
     """Chỉnh nhẹ tốc độ, cao độ trầm (kinh dị) hoặc áp hiệu ứng điện thoại/băng ghi âm (radio)."""
     in_wav = Path(in_wav)
     out_wav = Path(out_wav)
+    if in_wav.suffix.lower() == ".wav":
+        validate_media(in_wav, kind="wav", use_ffprobe=False)
     filters: List[str] = []
 
     if abs(pitch_semitones) > 0.01:
@@ -212,11 +316,11 @@ def apply_voice_fx(
 
     if not filters:
         if in_wav != out_wav:
-            with staged_output(out_wav, kind="wav") as staged_wav:
+            with staged_output(out_wav, kind="wav", use_ffprobe=False) as staged_wav:
                 run_ffmpeg(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(in_wav), "-ar", str(SAMPLE_RATE), "-ac", "1", str(staged_wav)], "CopyWAV")
         return out_wav
 
-    with staged_output(out_wav, kind="wav") as staged_wav:
+    with staged_output(out_wav, kind="wav", use_ffprobe=False) as staged_wav:
         cmd = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(in_wav),
@@ -236,7 +340,9 @@ def fit_audio_to_slot(
     min_slowdown: float = 0.94,
 ) -> Tuple[Path, float]:
     """Căn tốc độ câu lồng tiếng Việt khớp khung thời gian gốc mà vẫn tự nhiên (cho Luồng 1 Remake)."""
-    actual = probe_duration(in_wav)
+    in_wav = Path(in_wav)
+    validate_media(in_wav, kind="wav", use_ffprobe=False)
+    actual = fast_wav_duration(in_wav, strict=True)
     if actual <= 0.05 or target_duration <= 0.1:
         apply_voice_fx(in_wav, out_wav)
         return out_wav, actual
@@ -251,7 +357,7 @@ def fit_audio_to_slot(
     else:
         apply_voice_fx(in_wav, out_wav, speed=1.0)
 
-    return out_wav, probe_duration(out_wav)
+    return out_wav, fast_wav_duration(out_wav, strict=True)
 
 
 def concat_wavs(wav_paths: List[Path], out_wav: Path) -> Path:
@@ -260,12 +366,14 @@ def concat_wavs(wav_paths: List[Path], out_wav: Path) -> Path:
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     lines = []
     for p in wav_paths:
-        escaped = str(Path(p).resolve()).replace("'", "'\\''")
+        p = Path(p)
+        validate_media(p, kind="wav", use_ffprobe=False)
+        escaped = str(p.resolve()).replace("'", "'\\''")
         lines.append(f"file '{escaped}'")
     with attempt_temp_dir(out_wav.parent, prefix="concat_wav") as tmp_dir:
         list_file = tmp_dir / "concat.txt"
         list_file.write_text("\n".join(lines), encoding="utf-8")
-        with staged_output(out_wav, kind="wav") as staged_wav:
+        with staged_output(out_wav, kind="wav", use_ffprobe=False) as staged_wav:
             cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "concat", "-safe", "0", "-i", str(list_file),
