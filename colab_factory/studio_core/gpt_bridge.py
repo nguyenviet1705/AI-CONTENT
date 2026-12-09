@@ -158,34 +158,36 @@ Hãy thực hiện đúng 6 mục:
 [DÁN TIÊU ĐỀ + BEAT SHEET + TOÀN BỘ BẢN NHÁP KỊCH BẢN VÀO ĐÂY]
 """
 
-    prompts["06_prompt_audio_pass_colab_tags.txt"] = """Vai trò: đạo diễn âm thanh cho hệ thống dựng phim tự động Colab.
+    prompts["06_prompt_audio_pass_colab_tags.txt"] = """Vai trò: đạo diễn âm thanh & chuẩn hóa kịch bản cho hệ thống dựng phim tự động Colab (`NB02`).
 Từ kịch bản ĐÃ ĐƯỢC DUYỆT bên dưới, hãy:
-1. Chuyển mượt toàn bộ câu cứng/dài thành văn nói tự nhiên (dưới 22 chữ/câu), bỏ sạch từ cấm AI.
-2. Chia kịch bản thành 4 đến 5 cảnh POV nhất quán (tuyệt đối không vẽ cận mặt nhân vật lặp lại).
-3. Gắn ĐÚNG cú pháp thẻ đạo diễn trên DÒNG RIÊNG để hệ thống Google Colab đọc tự động:
-   - Trên cùng file (để Colab tự cấu hình TOÀN BỘ tập mà không cần gõ tay):
-     [TITLE: Tiêu đề YouTube đầy đủ của tập truyện]
+1. Chuyển mượt toàn bộ câu cứng/dài thành văn nói tự nhiên (dưới 22 chữ/câu), bỏ sạch từ cấm AI, đổi đơn vị/giờ khó đọc sang tiếng Việt tự nhiên (`02:15` -> `hai giờ mười lăm phút`, `40cm` -> `bốn mươi phân`, `B2` -> `Bê hai`). TUYỆT ĐỐI không rút gọn hay tóm tắt nửa sau (nếu dài >1.800 từ, xuất từng phần 1.500–2.000 từ rồi dừng để chờ tôi gõ "Tiếp tục", không lặp header).
+2. CẤM dùng Markdown trong lời kể (`**`, `*`, `_`, `>`, `- `, `1.`). Chỉ xuất văn xuôi sạch và dấu câu bình thường.
+3. Gắn ĐÚNG cú pháp thẻ trên DÒNG RIÊNG (CẤM thêm chú thích phía sau bất kỳ thẻ `[...]` nào, CẤM bịa thẻ lạ ngoài danh sách):
+   - Trên cùng file (Colab tự cấu hình toàn bộ tập mà không cần gõ tay):
+     [TITLE: Tiêu đề YouTube đầy đủ của tập truyện | ĐÊM LẠNH]
      [THUMB: 3-5 CHỮ NGẮN IN HOA CHO THUMBNAIL]
-     [BADGE: NHÃN ĐỎ NGẮN GÓC TRÁI]
+     [BADGE: NHÃN ĐỎ NGẮN 2-4 CHỮ]
      [NARRATOR: Quang Sơn]
      [RADIO_VOICE: Hải Đăng]
      [ALT_VOICE: Ngọc Huyền]
      [PITCH: -0.5]
      [SPEED: 0.94]
      [AUDIO_STYLE: heavy]
-     [MUSIC: starter_heavy_horror_drone.wav]   (chọn 1 trong: starter_heavy_horror_drone.wav | starter_horror_tension_pulse.wav | starter_horror_ghost_piano.wav | starter_dark_drone.wav)
-     [AMBIENCE: mua_dem.wav]                   (chọn 1 trong: mua_dem.wav | den_re.wav | gio_dem.wav | phong_kin_am.wav | none)
-     [OVERLAY: film_grain]                     (chọn 1 trong: film_grain | cctv | none; nếu cctv thêm [CCTV: CAM-04  TEN-DIA-DIEM])
-     [DESCRIPTION: 2-3 câu mô tả ngắn chuẩn đăng YouTube trên 1 dòng]
+     [MUSIC: starter_heavy_horror_drone.wav]   (chọn 1 file có .wav: starter_heavy_horror_drone.wav | starter_horror_tension_pulse.wav | starter_horror_ghost_piano.wav | starter_dark_drone.wav)
+     [AMBIENCE: mua_dem.wav]                   (chọn 1: mua_dem.wav | den_re.wav | gio_dem.wav | phong_kin_am.wav | none)
+     [OVERLAY: film_grain]                     (chọn 1: film_grain | cctv | none; nếu cctv thêm [CCTV: CAM-04  TEN-DIA-DIEM])
+     [DESCRIPTION: 2-3 câu mô tả ngắn chuẩn đăng YouTube trên cùng 1 dòng]
      [TAGS: truyen kinh di, truyen ma dem khuya, dem lanh, quy tac quai dam]
-   - Đầu mỗi cảnh: [SCENE: 01 | mô tả cảnh POV bằng tiếng Anh, phong cách tối điện ảnh VN, no close-up faces, 16:9]
-   - Khoảng lặng hồi hộp: [NGHỈ 1.2s] hoặc [NGHỈ 2.0s]
-   - Tắt nhạc đột ngột trước cú ngoặt (dùng 2-3 lần đắt giá nhất): [NHẠC TẮT 1.5s]
-   - Tiếng động (24 tiếng có sẵn: go_cua, buoc_chan, go_bon_nhip, nhip_tim, boom_impact, stinger_giat, sub_drop, riser_cang, static_glitch, cua_keo_ket, khoa_cua_lach_cach, tieng_rac, tieng_tho, tieng_keo_le, tieng_cao_tuong, kim_loai_roi, den_tat_bup, nuoc_nho_giot, quat_tran_keu, chuong_dien_thoai_rung, may_nhip_tim_bip, gio_rit_khe_cua, sam_xa, dong_ho_tich_tac): [SFX: go_cua]
-   - Nếu cần tiếng động ĐỘC NHẤT riêng cho tập này chưa có trong 24 tiếng trên, ghi kèm mô tả tiếng Anh để AI AudioLDM trên Colab tự tạo: [SFX: ten_khong_dau | mô tả âm thanh ngắn bằng tiếng Anh]
-   - Nếu có đoạn băng ghi âm/điện thoại: [VOICE: radio] ...; nếu có lời thì thầm lạnh sát tai: [VOICE: whisper] ... rồi trả về [VOICE: narrator]
+   - Chia 4–5 cảnh (truyện <2.000 từ) hoặc 6–9 cảnh (2.000–6.000 từ). Mô tả NGẮN 15–28 từ tiếng Anh tập trung bối cảnh & vật thể VN (KHÔNG lặp cụm style vì SDXL đã tự nối sẵn; cảnh 01 làm nền Thumbnail nên cần khung hình tối gọn dễ đọc chữ):
+     [SCENE: 01 | Old Vietnamese apartment basement security booth, yellow desk lamp over thermal ticket printer, dark corridor behind scratched glass]
+   - Khoảng lặng hồi hộp: [NGHỈ 1.2s] hoặc [NGHỈ 1.8s]
+   - Ngắt nhạc đột ngột trước cú ngoặt (3–4 lần đắt giá nhất; đặt [SFX: riser_cang] trước và [NGHỈ 0.8s] sau nếu muốn im hẳn): [NHẠC TẮT 2.0s]
+   - Đổi chất giọng (BẮT BUỘC trả về [VOICE: narrator] ngay khi hết đoạn): [VOICE: radio], [VOICE: whisper], [VOICE: alt]
+   - Tiếng động SFX (mật độ ~1 SFX mỗi 150–250 từ, tên KHÔNG DẤU nối gạch dưới `_`):
+     + 24 tiếng có sẵn: go_cua, buoc_chan, go_bon_nhip, nhip_tim, boom_impact, stinger_giat, sub_drop, riser_cang, static_glitch, cua_keo_ket, khoa_cua_lach_cach, tieng_rac, tieng_tho, tieng_keo_le, tieng_cao_tuong, kim_loai_roi, den_tat_bup, nuoc_nho_giot, quat_tran_keu, chuong_dien_thoai_rung, may_nhip_tim_bip, gio_rit_khe_cua, sam_xa, dong_ho_tich_tac -> [SFX: go_cua]
+     + Tối đa 2–3 SFX đặc thù riêng/tập chưa có ở trên, viết kèm mô tả tiếng Anh ngắn sau `|` để AI AudioLDM trên Colab tự tạo: [SFX: ten_khong_dau | short realistic horror foley in English]
 
-Chỉ trả về bản kịch bản sạch hoàn chỉnh trong 1 khối markdown để tôi lưu thẳng thành file `final_script.md`.
+Chỉ trả về DUY NHẤT bản kịch bản sạch hoàn chỉnh trong 1 khối ```markdown ... ``` để tôi lưu thẳng thành file `final_script.md`.
 [DÁN KỊCH BẢN ĐÃ QUA STORY CRITIC VÀO ĐÂY]
 """
 

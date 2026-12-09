@@ -464,3 +464,51 @@ def test_nb01_optional_directives_in_translated_srt(tmp_path: Path):
         assert full_decode_ok(env["out_mp4"])[0]
     finally:
         env["CKPT"].release_lock()
+
+
+def test_horror_parser_strips_markdown_and_linter_flags_ai_typos():
+    from studio_core.script_parser import lint_horror_script, parse_horror_script
+
+    # 1. Markdown formatting (**bold**, *italic*, > quote, - bullet, *** divider) stripped from TTS speech
+    md_script = (
+        "[THUMB: ĐÊM LẠNH]\n"
+        "[MUSIC: starter_heavy_horror_drone.wav]\n"
+        "[AMBIENCE: den_re.wav]\n"
+        "[SCENE: 01 | Old Vietnamese narrow corridor with yellow bulb and iron door]\n"
+        "[VOICE: narrator]\n"
+        "**“Nam! Đừng mở cửa!”**\n"
+        "*Cạch.*\n"
+        "***\n"
+        "> Giọng nói vang sát sau lưng.\n"
+        "- Một bước chân nữa.\n"
+    )
+    events, _ = parse_horror_script(md_script)
+    speech_lines = [e.text for e in events if e.kind == "speech"]
+    assert speech_lines == [
+        "“Nam! Đừng mở cửa!”",
+        "Cạch.",
+        "Giọng nói vang sát sau lưng.",
+        "Một bước chân nữa.",
+    ]
+    assert lint_horror_script(md_script) == []
+
+    # 2. Linter catches accented SFX, trailing note after tag, missing .wav, and unclosed voice
+    bad_script = (
+        "[MUSIC: starter_heavy_horror_drone]\n"
+        "[AMBIENCE: mua_dem]\n"
+        "[SCENE: 01 | " + " ".join(["word"] * 50) + "]\n"
+        "[VOICE: unknown_role]\n"
+        "[SFX: tiếng_gõ]\n"
+        "[NGHỈ 1.5s] (tạo căng thẳng)\n"
+        "Phần còn lại giữ nguyên đoạn giữa.\n"
+    )
+    bad_events, _ = parse_horror_script(bad_script)
+    assert all("tạo căng thẳng" not in e.text for e in bad_events if e.kind == "speech")
+    warnings = lint_horror_script(bad_script)
+    joined = "\n".join(warnings)
+    assert "tiếng_gõ" in joined
+    assert "tạo căng thẳng" in joined
+    assert "rút gọn" in joined
+    assert "unknown_role" in joined
+    assert "thiếu đuôi file" in joined
+    assert "hơi dài" in joined

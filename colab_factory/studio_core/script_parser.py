@@ -273,6 +273,22 @@ class ScriptEvent:
         return asdict(self)
 
 
+_DIVIDER_RE = re.compile(r"^[\*_~\-=\s]{3,}$")
+_LEADING_MD_RE = re.compile(r"^(?:>+\s*|[-*+]\s+)")
+_TAG_TRAILING_NOTE_RE = re.compile(r"^(\[[^\]]+\])\s*\(([^)\n]+)\)\s*$")
+
+
+def _clean_speech_markdown(text: str) -> str:
+    """Loại bỏ ký tự định dạng Markdown thừa (**, *, _, >, gạch đầu dòng) khỏi lời kể TTS."""
+    s = _LEADING_MD_RE.sub("", text.strip())
+    s = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", s)
+    s = re.sub(r"__([^_\n]+)__", r"\1", s)
+    s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", s)
+    s = re.sub(r"(?<!\w)_([^_\n]+)_(?!\w)", r"\1", s)
+    s = re.sub(r"`([^`\n]+)`", r"\1", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def parse_horror_script(script_text: str) -> Tuple[List[ScriptEvent], List[Dict[str, str]]]:
     """Chuyển kịch bản có thẻ [SCENE]/[NGHỈ]/[NHẠC TẮT]/[SFX]/[VOICE] thành chuỗi sự kiện dựng phim."""
     events: List[ScriptEvent] = []
@@ -284,8 +300,11 @@ def parse_horror_script(script_text: str) -> Tuple[List[ScriptEvent], List[Dict[
 
     for raw_line in script_text.splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("```") or line.startswith("---"):
+        if not line or line.startswith("#") or line.startswith("```") or line.startswith("---") or _DIVIDER_RE.match(line):
             continue
+        tn = _TAG_TRAILING_NOTE_RE.match(line)
+        if tn:
+            line = tn.group(1).strip()
         if DIRECTIVE_RE.match(line):
             continue
 
@@ -344,7 +363,9 @@ def parse_horror_script(script_text: str) -> Tuple[List[ScriptEvent], List[Dict[
                 sfx_prompt = (sm.group(2) or "").strip()
                 events.append(ScriptEvent(kind="sfx", sfx_name=sfx_name, sfx_prompt=sfx_prompt, scene_id=current_scene))
                 continue
-            events.append(ScriptEvent(kind="speech", text=part, voice=current_voice, scene_id=current_scene))
+            cleaned_speech = _clean_speech_markdown(part)
+            if cleaned_speech:
+                events.append(ScriptEvent(kind="speech", text=cleaned_speech, voice=current_voice, scene_id=current_scene))
 
     if not scenes:
         scenes.append({
@@ -352,6 +373,81 @@ def parse_horror_script(script_text: str) -> Tuple[List[ScriptEvent], List[Dict[
             "prompt": "First-person POV dim empty Vietnamese apartment hallway at 2am, flickering warm light, moody dark cinematic, no people",
         })
     return events, scenes
+
+
+def lint_horror_script(script_text: str) -> List[str]:
+    """Kiểm tra nhanh lỗi cú pháp hay gặp do AI sinh ra trước khi chạy TTS/SDXL tốn GPU."""
+    warnings: List[str] = []
+    directives = extract_script_directives(script_text)
+    events, scenes = parse_horror_script(script_text)
+
+    # 1. Phát hiện thẻ [...] lạ hoặc sai chính tả/có dấu tiếng Việt/dính ghi chú bị rò vào lời đọc TTS
+    for raw_line in script_text.splitlines():
+        s_line = raw_line.strip()
+        tn = _TAG_TRAILING_NOTE_RE.match(s_line)
+        if tn:
+            warnings.append(
+                f"Phát hiện chú thích thừa sau thẻ (đã tự lọc khỏi TTS, nên xóa gọn): {s_line[:90]}"
+            )
+    leaked_brackets = [e.text for e in events if e.kind == "speech" and ("[" in e.text or "]" in e.text)]
+    for snippet in leaked_brackets[:5]:
+        warnings.append(
+            f"Phát hiện ngoặc vuông [...] rò vào lời đọc TTS (có thể sai tên thẻ, tên SFX có dấu hoặc dính chú thích sau thẻ): {snippet[:90]}"
+        )
+    if len(leaked_brackets) > 5:
+        warnings.append(f"... và còn {len(leaked_brackets) - 5} dòng chứa [...] khác rò vào lời đọc.")
+
+    # 2. Phát hiện dấu hiệu AI tự cắt cụt/tóm tắt truyện
+    trunc_re = re.compile(r"(giữ nguyên đoạn|phần còn lại giữ nguyên|tiếp tục như bản gốc|lược bớt|\.\.\.\s*hết phần)", re.IGNORECASE)
+    for e in events:
+        if e.kind == "speech" and trunc_re.search(e.text):
+            warnings.append(f"Nghi ngờ AI tự rút gọn/chèn ghi chú vào truyện: {e.text[:90]}")
+            break
+
+    # 3. Kiểm tra thẻ [VOICE: ...] lạ hoặc quên trả về [VOICE: narrator] quá lâu
+    valid_voices = {"narrator", "radio", "alt", "whisper"}
+    non_narrator_streak = 0
+    non_narrator_role = ""
+    flagged_roles: set[str] = set()
+    for e in events:
+        if e.kind != "speech":
+            continue
+        v = e.voice.lower()
+        if v not in valid_voices and v not in flagged_roles:
+            flagged_roles.add(v)
+            warnings.append(f"Thẻ [VOICE: {v}] không nằm trong 4 vai chuẩn (narrator/radio/alt/whisper) -> sẽ bị fallback về narrator.")
+        if v != "narrator":
+            non_narrator_streak += 1
+            non_narrator_role = v
+        else:
+            if non_narrator_streak > 12:
+                warnings.append(f"Đoạn [VOICE: {non_narrator_role}] kéo dài {non_narrator_streak} dòng liên tiếp — kiểm tra xem AI có quên trả về [VOICE: narrator] không.")
+            non_narrator_streak = 0
+    if non_narrator_streak > 12:
+        warnings.append(f"Đoạn cuối giữ [VOICE: {non_narrator_role}] suốt {non_narrator_streak} dòng — kiểm tra xem AI có quên trả về [VOICE: narrator] không.")
+
+    # 4. Kiểm tra định dạng tên file [MUSIC:] / [AMBIENCE:]
+    audio_exts = (".wav", ".mp3", ".m4a", ".flac", ".ogg")
+    m_val = directives.get("music_file", "").strip()
+    if m_val and m_val.lower() not in {"auto", "none"} and not m_val.lower().endswith(audio_exts):
+        warnings.append(f"[MUSIC: {m_val}] thiếu đuôi file (.wav/.mp3) — có thể không khớp đúng bản nhạc mong muốn.")
+    a_val = directives.get("ambience_file", "").strip()
+    if a_val and a_val.lower() not in {"auto", "none"} and not a_val.lower().endswith(audio_exts):
+        warnings.append(f"[AMBIENCE: {a_val}] thiếu đuôi file (.wav/.mp3) — tiếng môi trường sẽ không tải được.")
+
+    # 5. Kiểm tra độ dài prompt [SCENE:] để tránh vượt 77-token CLIP của SDXL
+    for sc in scenes:
+        w_cnt = len(sc.get("prompt", "").split())
+        if w_cnt > 45:
+            warnings.append(f"[SCENE: {sc['scene_id']}] mô tả hơi dài ({w_cnt} từ) — nên gọn 15–30 từ tiếng Anh vì SDXL tự nối phong cách kinh dị sẵn.")
+
+    # 6. Kiểm tra mật độ SFX quá dày
+    speech_words = sum(len(e.text.split()) for e in events if e.kind == "speech")
+    sfx_cnt = sum(1 for e in events if e.kind == "sfx")
+    if sfx_cnt > 60 or (speech_words >= 500 and sfx_cnt > speech_words / 40):
+        warnings.append(f"Mật độ SFX khá dày ({sfx_cnt} SFX / {speech_words} từ) — nên giữ khoảng 15–35 SFX để đỡ rối tai.")
+
+    return warnings
 
 
 # ==============================================================================
