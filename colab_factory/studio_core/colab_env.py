@@ -637,22 +637,74 @@ def load_yaml_config(config_path: str | Path) -> dict:
         return yaml.safe_load(f) or {}
 
 
-def find_font(root: Path, bold: bool = True) -> Optional[Path]:
-    """Tìm font BeVietnamPro có sẵn trong assets/fonts hoặc fallback hệ thống Linux."""
-    candidates = (
-        [
+def find_font(root: Path, bold: bool = True, preferred_name: str = "") -> Optional[Path]:
+    """Tìm font tiếng Việt (ưu tiên font thương hiệu chỉ định, fallback về BeVietnamPro hoặc hệ thống Linux)."""
+    module_fonts = Path(__file__).resolve().parents[1] / "assets" / "fonts"
+    candidates: list[Path] = []
+    if preferred_name:
+        clean_name = preferred_name.strip()
+        if clean_name:
+            candidates.extend([
+                root / "assets/fonts" / clean_name,
+                root / "colab_factory/assets/fonts" / clean_name,
+                module_fonts / clean_name,
+            ])
+    if bold:
+        candidates.extend([
             root / "assets/fonts/BeVietnamPro-Bold.ttf",
             root / "colab_factory/assets/fonts/BeVietnamPro-Bold.ttf",
+            module_fonts / "BeVietnamPro-Bold.ttf",
             Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-        ]
-        if bold
-        else [
+        ])
+    else:
+        candidates.extend([
             root / "assets/fonts/BeVietnamPro-Regular.ttf",
             root / "colab_factory/assets/fonts/BeVietnamPro-Regular.ttf",
+            module_fonts / "BeVietnamPro-Regular.ttf",
             Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-        ]
-    )
+        ])
     for p in candidates:
         if p.exists():
             return p
     return None
+
+
+def get_channel_brand(root: Path, channel_key: str) -> Dict[str, Any]:
+    """Đọc cấu hình tên kênh & font chữ xuyên suốt từ config/presets.yaml cho từng luồng (horror/remake/audiobook)."""
+    defaults: Dict[str, Dict[str, Any]] = {
+        "horror": {
+            "name": "ĐÊM LẠNH",
+            "font": "PlayfairDisplay-Bold.ttf",
+            "position": "top_right",
+            "opacity": 0.72,
+        },
+        "remake": {
+            "name": "PHIM GỌN",
+            "font": "BeVietnamPro-Bold.ttf",
+            "position": "top_right",
+            "opacity": 0.68,
+        },
+        "audiobook": {
+            "name": "TRẠM ĐÊM",
+            "font": "Lora-Bold.ttf",
+            "position": "top_right",
+            "opacity": 0.72,
+        },
+    }
+    base = dict(defaults.get(channel_key, defaults["horror"]))
+    cfg_candidates = [
+        root / "colab_factory/config/presets.yaml",
+        root / "config/presets.yaml",
+        Path(__file__).resolve().parents[1] / "config/presets.yaml",
+    ]
+    for cfg_p in cfg_candidates:
+        if cfg_p.exists():
+            try:
+                data = load_yaml_config(cfg_p)
+                ch = (data.get("channels") or {}).get(channel_key)
+                if isinstance(ch, dict):
+                    base.update({k: v for k, v in ch.items() if v is not None})
+                break
+            except Exception:
+                pass
+    return base

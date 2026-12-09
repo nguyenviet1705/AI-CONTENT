@@ -79,6 +79,60 @@ def _escape_ffmpeg_path(p: Path) -> str:
     return str(p.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
 
+def _escape_drawtext(text: str) -> str:
+    return (
+        str(text)
+        .replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "")
+        .replace("%", "\\%")
+        .strip()
+    )
+
+
+def _build_channel_watermark_filter(
+    channel_watermark: str,
+    workspace_root: Path,
+    font_name: str = "",
+    position: str = "top_right",
+    fontsize: int = 28,
+    opacity: float = 0.72,
+    accent_hex: str = "0xFFFFFF",
+) -> Optional[str]:
+    """Tạo filter drawtext tinh tế hiển thị tên kênh ở góc video với font thương hiệu đẹp, không che nội dung."""
+    wm = str(channel_watermark or "").strip()
+    if not wm or wm.lower() == "none":
+        return None
+    font_path = find_font(workspace_root, bold=True, preferred_name=font_name)
+    if not font_path:
+        return None
+    fp = _escape_ffmpeg_path(font_path)
+    safe_wm = _escape_drawtext(wm)
+    if not safe_wm:
+        return None
+
+    margin_x, margin_y = 34, 28
+    pos = str(position or "top_right").strip().lower()
+    if pos == "top_left":
+        x_expr, y_expr = f"{margin_x}", f"{margin_y}"
+    elif pos == "bottom_left":
+        x_expr, y_expr = f"{margin_x}", f"h-th-{margin_y}"
+    elif pos == "bottom_right":
+        x_expr, y_expr = f"w-tw-{margin_x}", f"h-th-{margin_y}"
+    else:  # top_right (mặc định — tránh đụng góc trái CCTV & phụ đề dưới)
+        x_expr, y_expr = f"w-tw-{margin_x}", f"{margin_y}"
+
+    alpha = max(0.25, min(1.0, float(opacity)))
+    return (
+        f"drawtext=fontfile='{fp}':text='{safe_wm}':"
+        f"fontcolor={accent_hex}@{alpha:.2f}:fontsize={fontsize}:"
+        f"x={x_expr}:y={y_expr}:"
+        f"shadowcolor=black@0.85:shadowx=2:shadowy=2:"
+        f"borderw=1:bordercolor=black@0.50:"
+        f"box=1:boxcolor=black@0.28:boxborderw=10"
+    )
+
+
 def _concat_entry(p: Path) -> str:
     escaped = str(p.resolve()).replace("'", "'\\''")
     return f"file '{escaped}'"
@@ -99,12 +153,25 @@ def render_horror_video(
     overlay_mode: str = "film_grain",  # 'none' | 'film_grain' | 'cctv'
     cctv_label: str = "CAM-04  B2-PARKING",
     prefer_nvenc: bool = True,
+    channel_watermark: str = "",
+    watermark_font: str = "PlayfairDisplay-Bold.ttf",
+    watermark_position: str = "top_right",
+    watermark_opacity: float = 0.72,
 ) -> Path:
     """Dựng video kinh dị 16:9 (staging theo attempt + probe trước khi replace master)."""
     out_mp4 = Path(out_mp4)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     enc_args = get_video_encoder_args(prefer_nvenc=prefer_nvenc, crf=20)
     font_path = find_font(workspace_root, bold=True)
+    wm_filter = _build_channel_watermark_filter(
+        channel_watermark=channel_watermark,
+        workspace_root=workspace_root,
+        font_name=watermark_font,
+        position=watermark_position,
+        fontsize=26,
+        opacity=watermark_opacity,
+        accent_hex="0xF2EDE4",
+    )
 
     with attempt_temp_dir(out_mp4.parent, prefix="horror_clips") as tmp_dir:
         clip_paths: List[Path] = []
@@ -136,6 +203,8 @@ def render_horror_video(
                         f"drawtext=fontfile='{fp}':text='● REC  {cctv_label}':"
                         f"fontcolor=white@0.85:fontsize=24:x=36:y=28:box=1:boxcolor=black@0.45:boxborderw=8"
                     )
+            if wm_filter:
+                vfilters.append(wm_filter)
 
             cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -226,6 +295,9 @@ def render_remake_mode_a_video(
     mirror_horizontal: bool = False,
     burn_subtitles: bool = True,
     prefer_nvenc: bool = True,
+    watermark_font: str = "BeVietnamPro-Bold.ttf",
+    watermark_position: str = "top_right",
+    watermark_opacity: float = 0.68,
 ) -> Path:
     """Biến đổi video nguồn (Chế độ A) với staging & probe bảo toàn master cũ."""
     out_mp4 = Path(out_mp4)
@@ -285,12 +357,17 @@ def render_remake_mode_a_video(
         cur_label = "[cleaned]"
 
     post_filters: List[str] = []
-    if channel_watermark and font_path:
-        fp = _escape_ffmpeg_path(font_path)
-        wm = channel_watermark.replace(":", " ").replace("'", "")
-        post_filters.append(
-            f"drawtext=fontfile='{fp}':text='{wm}':fontcolor=white@0.55:fontsize=30:x=w-tw-36:y=36"
-        )
+    wm_filter = _build_channel_watermark_filter(
+        channel_watermark=channel_watermark,
+        workspace_root=workspace_root,
+        font_name=watermark_font,
+        position=watermark_position,
+        fontsize=30 if aspect == "9:16" else 28,
+        opacity=watermark_opacity,
+        accent_hex="0xFFFFFF",
+    )
+    if wm_filter:
+        post_filters.append(wm_filter)
     if burn_subtitles and ass_path.exists():
         ass_esc = _escape_ffmpeg_path(ass_path)
         fdir_esc = _escape_ffmpeg_path(fonts_dir)
@@ -338,6 +415,10 @@ def render_audiobook_video(
     height: int = 720,
     fps: int = 24,
     prefer_nvenc: bool = True,
+    channel_watermark: str = "",
+    watermark_font: str = "Lora-Bold.ttf",
+    watermark_position: str = "top_right",
+    watermark_opacity: float = 0.72,
 ) -> Path:
     """Dựng video Audiobook 16:9 với staging & probe bảo toàn master cũ."""
     out_mp4 = Path(out_mp4)
@@ -362,6 +443,17 @@ def render_audiobook_video(
             f"drawtext=fontfile='{fr}':text='{safe_sub}':fontcolor=0xFFD766:fontsize=28:"
             f"x=(w-tw)/2:y=h-152:shadowcolor=black@0.8:shadowx=2:shadowy=2"
         )
+    wm_filter = _build_channel_watermark_filter(
+        channel_watermark=channel_watermark,
+        workspace_root=workspace_root,
+        font_name=watermark_font,
+        position=watermark_position,
+        fontsize=26,
+        opacity=watermark_opacity,
+        accent_hex="0xFFE8B0",
+    )
+    if wm_filter:
+        draw_texts.append(wm_filter)
 
     bg_chain = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"

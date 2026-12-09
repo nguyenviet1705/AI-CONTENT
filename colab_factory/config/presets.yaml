@@ -4,6 +4,24 @@
 drive_root: "/content/drive/MyDrive/AI_CONTENT_STUDIO"
 kaggle_root: "/kaggle/working/AI_CONTENT_STUDIO"
 
+# 3 thương hiệu kênh riêng biệt xuyên suốt 3 luồng (sửa tên kênh 1 lần ở đây để dùng cho mọi tập)
+channels:
+  horror:
+    name: "ĐÊM LẠNH"
+    font: "PlayfairDisplay-Bold.ttf"   # Font có chân điện ảnh, hợp không khí kinh dị
+    position: "top_right"              # top_right | top_left | bottom_right | bottom_left
+    opacity: 0.72
+  remake:
+    name: "PHIM GỌN"
+    font: "BeVietnamPro-Bold.ttf"      # Font hiện đại sắc nét cho Shorts/TikTok/YouTube
+    position: "top_right"
+    opacity: 0.68
+  audiobook:
+    name: "TRẠM ĐÊM"
+    font: "Lora-Bold.ttf"              # Font sách văn học ấm áp, thanh lịch
+    position: "top_right"
+    opacity: 0.72
+
 # 25 giọng dựng sẵn của VieNeu-TTS v3 Turbo (48 kHz)
 voices:
   horror:

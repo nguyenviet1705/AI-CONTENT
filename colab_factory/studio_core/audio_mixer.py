@@ -26,23 +26,44 @@ def _amix_normalize_flag() -> str:
     return ":normalize=0" if _AMIX_HAS_NORMALIZE else ""
 
 
-def _build_mute_volume_expr(mute_windows: List[Tuple[float, float]]) -> str:
-    """Tạo biểu thức volume FFmpeg hạ mượt nhạc nền về 0 tại các khoảng [NHẠC TẮT] trước cú twist."""
+def _build_mute_volume_expr(
+    mute_windows: List[Tuple[float, float]],
+    fade_out_sec: float = 0.18,
+    fade_in_sec: float = 0.40,
+) -> str:
+    """Tạo biểu thức volume FFmpeg hạ mượt hoặc cắt gắt nhạc nền về 0 tại các khoảng [NHẠC TẮT] trước cú twist."""
     if not mute_windows:
         return "1"
     terms = []
+    fo = max(0.04, float(fade_out_sec))
+    fi = max(0.10, float(fade_in_sec))
     for s, e in mute_windows:
         s = max(0.2, float(s))
         e = max(s + 0.3, float(e))
-        fade_in_end = e + 0.40
-        fade_out_start = max(0.0, s - 0.18)
+        fade_in_end = e + fi
+        fade_out_start = max(0.0, s - fo)
         term = (
-            f"if(between(t,{fade_out_start:.3f},{s:.3f}),({s:.3f}-t)/0.180,"
+            f"if(between(t,{fade_out_start:.3f},{s:.3f}),({s:.3f}-t)/{fo:.3f},"
             f"if(between(t,{s:.3f},{e:.3f}),0,"
-            f"if(between(t,{e:.3f},{fade_in_end:.3f}),(t-{e:.3f})/0.400,1)))"
+            f"if(between(t,{e:.3f},{fade_in_end:.3f}),(t-{e:.3f})/{fi:.3f},1)))"
         )
         terms.append(f"({term})")
     return "*".join(terms)
+
+
+def resolve_sfx_file(name: str, search_dirs: List[Path]) -> Optional[Path]:
+    """Tìm file SFX ưu tiên thư mục riêng của từng tập trước rồi mới tới kho assets/sfx chung."""
+    clean = str(name or "").strip()
+    if not clean:
+        return None
+    for sdir in search_dirs:
+        if not sdir or not sdir.exists():
+            continue
+        for ext in ("", ".wav", ".mp3", ".ogg", ".flac", ".m4a"):
+            cand = sdir / f"{clean}{ext}"
+            if cand.exists() and cand.is_file():
+                return cand
+    return None
 
 
 def master_voice_track(
@@ -81,10 +102,16 @@ def mix_horror_4track(
     music_db: float = -24.0,
     ambience_db: float = -30.0,
     sfx_db: float = -16.0,
+    extra_sfx_dirs: Optional[List[Path]] = None,
+    audio_style: str = "standard",  # 'standard' | 'heavy'
 ) -> Path:
-    """Trộn chuẩn 4 Track theo AI_Content_Studio_Knowledge_Base_v2.md (commit nguyên tử theo attempt)."""
+    """Trộn chuẩn 4 Track theo Knowledge Base v2 (hỗ trợ preset 'heavy' nặng đô & thư mục SFX riêng từng tập)."""
     out_wav = Path(out_wav)
     out_wav.parent.mkdir(parents=True, exist_ok=True)
+    is_heavy = str(audio_style or "standard").strip().lower() == "heavy"
+    eff_music_db = float(music_db) + (2.0 if is_heavy else 0.0)
+    eff_sfx_db = float(sfx_db) + (3.5 if is_heavy else 0.0)
+    sfx_search_dirs = [Path(d) for d in (extra_sfx_dirs or [])] + [Path(sfx_dir)]
 
     with attempt_temp_dir(out_wav.parent, prefix="mix_horror") as tmp_dir:
         mastered_voice = tmp_dir / "master_voice.wav"
@@ -101,12 +128,18 @@ def mix_horror_4track(
 
         if music_path and music_path.exists():
             cmd += ["-stream_loop", "-1", "-i", str(music_path)]
-            mute_expr = _build_mute_volume_expr(mute_windows)
+            mute_expr = _build_mute_volume_expr(
+                mute_windows,
+                fade_out_sec=(0.08 if is_heavy else 0.18),
+                fade_in_sec=(0.35 if is_heavy else 0.40),
+            )
             fade_out_t = max(0.5, total_dur - 2.5)
+            music_eq = "lowshelf=g=4.0:f=95," if is_heavy else ""
             filter_parts.append(
                 f"[{next_idx}:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
                 f"aformat=sample_rates=48000:channel_layouts=stereo,"
-                f"volume={music_db}dB,"
+                f"{music_eq}"
+                f"volume={eff_music_db}dB,"
                 f"volume='{mute_expr}':eval=frame,"
                 f"afade=t=in:st=0:d=2.0,afade=t=out:st={fade_out_t:.3f}:d=2.5[m1]"
             )
@@ -131,23 +164,19 @@ def mix_horror_4track(
             time_sec = float(ev.get("time_sec", 0.0))
             if not name:
                 continue
-            found = None
-            for ext in ("", ".wav", ".mp3", ".ogg"):
-                cand = sfx_dir / f"{name}{ext}"
-                if cand.exists():
-                    found = cand
-                    break
+            found = resolve_sfx_file(name, sfx_search_dirs)
             if found:
                 valid_sfx.append((found, max(0, int(round(time_sec * 1000)))))
             else:
-                print(f"[MIX] Bỏ qua SFX chưa có file: {name} (hãy đặt trong {sfx_dir})")
+                print(f"[MIX] Bỏ qua SFX chưa có file: {name} (hãy đặt trong {sfx_search_dirs[0]} hoặc {sfx_dir})")
 
+        sfx_tail = ",aecho=0.82:0.85:42:0.20" if is_heavy else ""
         for s_i, (sfx_path, delay_ms) in enumerate(valid_sfx):
             cmd += ["-i", str(sfx_path)]
             lbl = f"[s{s_i}]"
             filter_parts.append(
                 f"[{next_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,"
-                f"volume={sfx_db}dB,adelay={delay_ms}|{delay_ms}{lbl}"
+                f"volume={eff_sfx_db}dB{sfx_tail},adelay={delay_ms}|{delay_ms}{lbl}"
             )
             mix_labels.append(lbl)
             next_idx += 1
@@ -168,7 +197,8 @@ def mix_horror_4track(
             ]
             run_ffmpeg(cmd_run, "Horror4TrackMix")
 
-    print(f"[MIX] ✓ Đã trộn xong bản 4-Track Horror ({total_dur/60:.1f} phút, {len(valid_sfx)} SFX, {len(mute_windows)} cú ngắt nhạc)")
+    style_lbl = "Nặng đô" if is_heavy else "Chuẩn"
+    print(f"[MIX] ✓ Đã trộn xong bản 4-Track Horror [{style_lbl}] ({total_dur/60:.1f} phút, {len(valid_sfx)} SFX, {len(mute_windows)} cú ngắt nhạc)")
     return out_wav
 
 

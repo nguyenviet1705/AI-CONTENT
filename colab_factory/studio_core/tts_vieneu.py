@@ -290,8 +290,10 @@ def apply_voice_fx(
     speed: float = 1.0,
     pitch_semitones: float = 0.0,
     radio_fx: bool = False,
+    whisper_fx: bool = False,
+    dark_room_fx: bool = False,
 ) -> Path:
-    """Chỉnh nhẹ tốc độ, cao độ trầm (kinh dị) hoặc áp hiệu ứng điện thoại/băng ghi âm (radio)."""
+    """Chỉnh tốc độ, cao độ trầm, hiệu ứng radio/ghi âm, thì thầm sát tai (whisper) hoặc không gian phòng tối."""
     in_wav = Path(in_wav)
     out_wav = Path(out_wav)
     if in_wav.suffix.lower() == ".wav":
@@ -312,7 +314,14 @@ def apply_voice_fx(
         filters.append(f"atempo={s:.4f}")
 
     if radio_fx:
-        filters.append("highpass=f=320,lowpass=f=2900,acompressor=threshold=-20dB:ratio=4,volume=1.1")
+        filters.append("highpass=f=320,lowpass=f=2900,acompressor=threshold=-20dB:ratio=4,aecho=0.8:0.85:32:0.15,volume=1.1")
+    elif whisper_fx:
+        filters.append(
+            "highpass=f=420,equalizer=f=3200:width_type=q:width=1.2:g=4.5,"
+            "acompressor=threshold=-24dB:ratio=4.5:attack=10:release=120,aecho=0.8:0.85:26:0.18,volume=0.92"
+        )
+    elif dark_room_fx:
+        filters.append("lowshelf=g=2.2:f=145,aecho=0.85:0.88:22:0.12")
 
     if not filters:
         if in_wav != out_wav:

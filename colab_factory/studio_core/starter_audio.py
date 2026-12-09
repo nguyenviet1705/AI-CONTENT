@@ -196,11 +196,96 @@ def _synth_chapter_chime(sr: int = 48000) -> np.ndarray:
     return chime * attack * 0.7
 
 
+def _synth_heavy_horror_drone(sr: int = 48000, duration: float = 60.0) -> np.ndarray:
+    """Nhạc nền kinh dị nặng đô: sub-bass sâu 41Hz, tritone rợn, tiếng kim loại kéo trầm & sóng gió tối."""
+    rng = np.random.default_rng(109)
+    n = int(sr * duration)
+    t = np.linspace(0, duration, n, endpoint=False, dtype=np.float32)
+    lfo1 = 0.45 + 0.55 * np.sin(2 * np.pi * 0.042 * t)
+    lfo2 = 0.35 + 0.65 * (0.5 + 0.5 * np.sin(2 * np.pi * 0.073 * t + 0.9)) ** 2
+    sub = 0.52 * np.sin(2 * np.pi * 41.2 * t + 0.3 * np.sin(2 * np.pi * 0.06 * t))
+    fifth = 0.24 * np.sin(2 * np.pi * 61.74 * t)
+    tritone = 0.18 * lfo1 * np.sin(2 * np.pi * 87.31 * t)
+    dissonance = 0.10 * lfo2 * np.sin(2 * np.pi * 185.0 * t + 0.6 * np.sin(2 * np.pi * 0.19 * t))
+    dark_air = 0.18 * lfo2 * _butter_filter(_make_pink_noise(n, rng), sr, [85, 520], "band", 2)
+    bow_shimmer = 0.09 * lfo1 * _butter_filter(_make_pink_noise(n, rng), sr, [900, 2100], "band", 2)
+    mix = _butter_filter(sub + fifth + tritone + dissonance + dark_air + bow_shimmer, sr, 1800.0, "low", 2)
+    return _crossfade_loop(mix * 0.62, int(sr * 3.0))
+
+
+def _synth_riser_tension(sr: int = 48000) -> np.ndarray:
+    """Tiếng kéo căng tăng dần (4 giây) trước cú hù hoặc cao trào kinh dị."""
+    rng = np.random.default_rng(909)
+    dur = 4.0
+    n = int(sr * dur)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    prog = (t / dur) ** 1.8
+    freq = 65.0 + 360.0 * prog
+    phase = 2.0 * np.pi * np.cumsum(freq) / sr
+    tone = 0.42 * np.sin(phase) + 0.28 * np.sin(1.414 * phase) + 0.15 * np.sin(2.02 * phase)
+    sweep_noise = _butter_filter(_make_pink_noise(n, rng), sr, [350, 4200], "band", 2) * (0.15 + 0.70 * prog)
+    env = (prog ** 0.9) * np.minimum(1.0, (dur - t) / 0.04)
+    return (tone * 0.65 + sweep_noise * 0.55) * env * 0.92
+
+
+def _synth_wall_crack(sr: int = 48000) -> np.ndarray:
+    """Tiếng rắc khô lạnh (tường nứt / gạch xê dịch / gỗ gãy)."""
+    rng = np.random.default_rng(910)
+    dur = 0.75
+    n = int(sr * dur)
+    out = np.zeros(n, dtype=np.float32)
+    for start_s, gain, band in [(0.03, 0.95, [900, 5200]), (0.08, 0.65, [600, 3400]), (0.19, 0.80, [1100, 6000])]:
+        d = 0.14
+        m = int(sr * d)
+        tt = np.linspace(0, d, m, endpoint=False, dtype=np.float32)
+        burst = _butter_filter(rng.standard_normal(m).astype(np.float32), sr, band, "band", 2)
+        snap = (burst * 0.75 + 0.35 * np.sin(2 * np.pi * 240.0 * tt * np.exp(-tt * 14.0))) * np.exp(-tt * 38.0) * gain
+        idx = int(start_s * sr)
+        out[idx : idx + m] += snap
+    return out * 0.9
+
+
+def _synth_cold_breath(sr: int = 48000) -> np.ndarray:
+    """Tiếng thở lạnh chậm sát tai trong bóng tối."""
+    rng = np.random.default_rng(911)
+    dur = 3.2
+    n = int(sr * dur)
+    pink = _make_pink_noise(n, rng)
+    air = _butter_filter(pink, sr, [450, 2600], "band", 2)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    inhale = np.exp(-((t - 0.75) / 0.32) ** 2) * 0.65
+    exhale = np.exp(-((t - 2.10) / 0.48) ** 2) * 0.95
+    return air * (inhale + exhale) * 0.78
+
+
+def _synth_metal_drop(sr: int = 48000) -> np.ndarray:
+    """Tiếng vật kim loại / chìa khóa / lon rỗng rơi lăn trên nền gạch."""
+    rng = np.random.default_rng(912)
+    dur = 1.9
+    n = int(sr * dur)
+    out = np.zeros(n, dtype=np.float32)
+    for start_s, gain, scale in [(0.04, 1.0, 1.0), (0.34, 0.58, 1.06), (0.58, 0.35, 1.12), (0.78, 0.22, 0.97)]:
+        d = 0.45
+        m = int(sr * d)
+        tt = np.linspace(0, d, m, endpoint=False, dtype=np.float32)
+        ring = (
+            0.40 * np.sin(2 * np.pi * 1180.0 * scale * tt) * np.exp(-tt * 14.0)
+            + 0.32 * np.sin(2 * np.pi * 2410.0 * scale * tt) * np.exp(-tt * 19.0)
+            + 0.22 * np.sin(2 * np.pi * 3870.0 * scale * tt) * np.exp(-tt * 24.0)
+            + 0.25 * _butter_filter(rng.standard_normal(m).astype(np.float32), sr, [1200, 6500], "band", 2) * np.exp(-tt * 42.0)
+        ) * gain
+        idx = int(start_s * sr)
+        end = min(n, idx + m)
+        out[idx:end] += ring[: end - idx]
+    return out * 0.85
+
+
 def ensure_starter_audio_pack(workspace_root: str | Path, overwrite: bool = False, sr: int = 48000) -> Dict[str, Path]:
     """Tạo trọn bộ nhạc nền, ambience và SFX cơ bản nếu trong Drive chưa có file nào."""
     assets = Path(workspace_root) / "assets"
     specs = {
         "music/horror/starter_dark_drone.wav": lambda: _synth_dark_drone(sr),
+        "music/horror/starter_heavy_horror_drone.wav": lambda: _synth_heavy_horror_drone(sr),
         "music/remake/starter_remake_bg.wav": lambda: _synth_warm_pad(sr, 60.0, (146.83, 174.61, 220.0, 261.63)),
         "music/audiobook/starter_night_pad.wav": lambda: _synth_warm_pad(sr, 60.0, (130.81, 164.81, 196.0, 246.94)),
         "ambience/mua_dem.wav": lambda: _synth_rain(sr),
@@ -212,6 +297,10 @@ def ensure_starter_audio_pack(workspace_root: str | Path, overwrite: bool = Fals
         "sfx/boom_impact.wav": lambda: _synth_boom_impact(sr),
         "sfx/static_glitch.wav": lambda: _synth_static_glitch(sr),
         "sfx/cua_keo_ket.wav": lambda: _synth_door_creak(sr),
+        "sfx/riser_cang.wav": lambda: _synth_riser_tension(sr),
+        "sfx/tieng_rac.wav": lambda: _synth_wall_crack(sr),
+        "sfx/tieng_tho.wav": lambda: _synth_cold_breath(sr),
+        "sfx/kim_loai_roi.wav": lambda: _synth_metal_drop(sr),
         "sfx/chuyen_chuong.wav": lambda: _synth_chapter_chime(sr),
     }
 

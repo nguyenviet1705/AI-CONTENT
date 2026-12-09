@@ -168,6 +168,81 @@ def is_default_fallback_image(
         return False
 
 
+def find_custom_image_with_stem(folder: Path, stem: str) -> Optional[Path]:
+    """Tìm ảnh thủ công theo stem hỗ trợ đủ .png/.jpg/.jpeg/.webp."""
+    if not folder.exists():
+        return None
+    for ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        cand = folder / f"{stem}{ext}"
+        if cand.exists() and cand.is_file():
+            return cand
+    return None
+
+
+def prepare_custom_scene_images(
+    scenes_dir: Path,
+    scene_ids: List[str],
+    target_size: Tuple[int, int] = (1280, 720),
+) -> Dict[str, Path]:
+    """Ánh xạ ảnh người dùng tự tải vào scenes/ (hỗ trợ .png/.jpg/.jpeg/.webp, đặt tên bất kỳ) thành scene_<id>.png chuẩn 16:9."""
+    from PIL import Image
+
+    scenes_dir = Path(scenes_dir)
+    scenes_dir.mkdir(parents=True, exist_ok=True)
+    exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+    # Thu thập các ảnh người dùng đưa vào (bỏ qua thumb_bg.* và ảnh fallback mặc định)
+    all_imgs = sorted(
+        p for p in scenes_dir.iterdir()
+        if p.is_file()
+        and p.suffix.lower() in exts
+        and not p.stem.lower().startswith("thumb_bg")
+        and not p.name.startswith(".")
+    )
+    user_pool = [p for p in all_imgs if not is_default_fallback_image(p)]
+    if not user_pool:
+        raise FileNotFoundError(
+            f"Bạn đã chọn chế độ dùng ảnh tự tải lên nhưng chưa thấy ảnh nào trong '{scenes_dir}'. "
+            f"Hãy tải ảnh (.png/.jpg/.webp) vào thư mục scenes/ (có thể đặt scene_01.jpg, scene_02.jpg... hoặc tên bất kỳ)."
+        )
+
+    def _fit_save_png(src: Path, dst: Path) -> Path:
+        if src.resolve() == dst.resolve() and src.suffix.lower() == ".png":
+            return dst
+        with Image.open(src) as im:
+            im = im.convert("RGB")
+            tw, th = target_size
+            iw, ih = im.size
+            target_ratio = tw / th
+            cur_ratio = iw / ih
+            if cur_ratio > target_ratio:
+                new_w = int(ih * target_ratio)
+                left = (iw - new_w) // 2
+                im = im.crop((left, 0, left + new_w, ih))
+            else:
+                new_h = int(iw / target_ratio)
+                top = (ih - new_h) // 2
+                im = im.crop((0, top, iw, top + new_h))
+            if im.size != (tw, th):
+                im = im.resize((tw, th), Image.Resampling.LANCZOS)
+            with staged_output(dst, kind="image") as staged_img:
+                im.save(str(staged_img), quality=95)
+        return dst
+
+    result: Dict[str, Path] = {}
+    for idx, sid in enumerate(scene_ids):
+        dst = scenes_dir / f"scene_{sid}.png"
+        named = find_custom_image_with_stem(scenes_dir, f"scene_{sid}")
+        if named is not None and not is_default_fallback_image(named):
+            src = named
+        else:
+            src = user_pool[idx % len(user_pool)]
+        _fit_save_png(src, dst)
+        result[sid] = dst
+    print(f"[IMG] ✓ Đã nạp {len(result)} cảnh từ ảnh tự tải lên của bạn trong {scenes_dir.name}/ (0 GPU).")
+    return result
+
+
 def create_fallback_dark_bg(out_path: Path, accent_rgb: Tuple[int, int, int] = (28, 36, 48)) -> Path:
     """Tạo ảnh nền tối nghệ thuật bằng Pillow (0 VRAM) nếu người dùng chọn bỏ qua SDXL."""
     out_path = Path(out_path)
