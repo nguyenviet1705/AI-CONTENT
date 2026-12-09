@@ -1,13 +1,38 @@
-"""Quản lý môi trường Google Colab / Kaggle, Google Drive, VRAM/RAM và FFmpeg NVENC."""
+"""Quản lý môi trường Google Colab / Kaggle, Google Drive, VRAM/RAM, FFmpeg và xác thực media."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import gc
+import json
 import os
-import shutil
-import subprocess
 from pathlib import Path
-from typing import Dict, Optional
+import shutil
+import struct
+import subprocess
+from typing import Any, Dict, Iterator, Optional
+import uuid
+
+
+class FFmpegExecutionError(RuntimeError):
+    """Lỗi có ngữ cảnh khi chạy FFmpeg/ffprobe."""
+
+    def __init__(self, step: str, returncode: int, stderr_tail: str, cmd: Optional[list[str]] = None) -> None:
+        self.step = step
+        self.returncode = returncode
+        self.stderr_tail = stderr_tail
+        self.cmd = cmd or []
+        super().__init__(f"[{step}] Lỗi FFmpeg (code {returncode}):\n{stderr_tail}")
+
+
+class MediaValidationError(RuntimeError):
+    """Lỗi xác thực hợp đồng media trước khi publish hoặc khi resume."""
+
+    def __init__(self, path: str | Path, kind: str, reason: str) -> None:
+        self.path = Path(path)
+        self.kind = kind
+        self.reason = reason
+        super().__init__(f"[MEDIA:{kind}] File không hợp lệ '{self.path}': {reason}")
 
 
 def detect_platform() -> str:
@@ -128,23 +153,286 @@ def get_video_encoder_args(prefer_nvenc: bool = True, crf: int = 20) -> list[str
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
 
 
-def run_ffmpeg(cmd: list[str], desc: str = "FFmpeg") -> None:
-    """Chạy FFmpeg an toàn và in lỗi rõ ràng nếu thất bại."""
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+def run_ffmpeg(cmd: list[str], desc: str = "FFmpeg", timeout_sec: Optional[float] = None) -> None:
+    """Chạy FFmpeg an toàn và ném lỗi có ngữ cảnh rõ ràng nếu thất bại."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise FFmpegExecutionError(desc, -1, f"Quá thời gian cho phép ({timeout_sec}s)", cmd=cmd) from exc
     if proc.returncode != 0:
-        tail = "\n".join(proc.stderr.splitlines()[-25:])
-        raise RuntimeError(f"[{desc}] Lỗi FFmpeg (code {proc.returncode}):\n{tail}")
+        tail = "\n".join(proc.stderr.splitlines()[-30:])
+        raise FFmpegExecutionError(desc, proc.returncode, tail, cmd=cmd)
 
 
-def probe_duration(media_path: str | Path) -> float:
+def probe_media(media_path: str | Path, strict: bool = True) -> Dict[str, Any]:
+    """Đọc metadata stream/format chuẩn JSON bằng ffprobe; chế độ strict ném MediaValidationError nếu lỗi."""
+    p = Path(media_path)
+    if not p.exists() or p.stat().st_size == 0:
+        if strict:
+            raise MediaValidationError(p, "media", "File không tồn tại hoặc 0 byte")
+        return {}
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-show_streams", "-show_format", "-of", "json",
+        str(p),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0 or not res.stdout.strip():
+        if strict:
+            raise MediaValidationError(p, "media", res.stderr.strip() or f"ffprobe exit {res.returncode}")
+        return {}
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        if strict:
+            raise MediaValidationError(p, "media", f"JSON ffprobe không hợp lệ: {exc}") from exc
+        return {}
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    if strict and not streams:
+        raise MediaValidationError(p, "media", "Không tìm thấy stream media nào")
+    dur = 0.0
+    try:
+        dur = float(fmt.get("duration") or 0.0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur <= 0.0:
+        for st in streams:
+            try:
+                sd = float(st.get("duration") or 0.0)
+                if sd > dur:
+                    dur = sd
+            except (TypeError, ValueError):
+                pass
+    data["duration"] = dur
+    return data
+
+
+def _infer_media_kind(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext == ".wav":
+        return "wav"
+    if ext in {".mp4", ".mkv", ".mov", ".m4v", ".webm"}:
+        return "mp4"
+    if ext in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
+        return "image"
+    if ext == ".json":
+        return "json"
+    if ext in {".mp3", ".m4a", ".aac", ".ogg", ".flac"}:
+        return "audio"
+    return "file"
+
+
+def _validate_wav_structure(path: Path) -> Dict[str, Any]:
+    """Kiểm tra chặt WAV gồm RIFF/data chunk size so với kích thước thật + đọc mẫu cuối để bắt WAV cắt đuôi."""
+    import soundfile as sf
+
+    file_size = path.stat().st_size
+    if file_size < 44:
+        raise MediaValidationError(path, "wav", f"Kích thước quá nhỏ ({file_size} bytes)")
+
+    with open(path, "rb") as f:
+        header = f.read(12)
+        if len(header) < 12 or header[:4] not in (b"RIFF", b"RF64") or header[8:12] != b"WAVE":
+            raise MediaValidationError(path, "wav", "Thiếu header RIFF/WAVE hợp lệ")
+        if header[:4] == b"RIFF":
+            riff_size = struct.unpack("<I", header[4:8])[0]
+            expected_total = riff_size + 8
+            if file_size < expected_total:
+                raise MediaValidationError(
+                    path, "wav", f"WAV bị cắt đuôi (thực tế {file_size}B < khai báo RIFF {expected_total}B)"
+                )
+            # Duyệt các chunk để xác nhận chunk 'data' không bị cắt cụt
+            found_data = False
+            pos = 12
+            while pos + 8 <= file_size:
+                f.seek(pos)
+                ch_hdr = f.read(8)
+                if len(ch_hdr) < 8:
+                    break
+                ch_id = ch_hdr[:4]
+                ch_size = struct.unpack("<I", ch_hdr[4:8])[0]
+                if ch_id == b"data":
+                    found_data = True
+                    if pos + 8 + ch_size > file_size:
+                        raise MediaValidationError(
+                            path, "wav", f"Chunk data WAV bị cắt đuôi (cần {pos + 8 + ch_size}B, chỉ có {file_size}B)"
+                        )
+                    break
+                pos += 8 + ch_size + (ch_size & 1)
+            if not found_data:
+                raise MediaValidationError(path, "wav", "Không tìm thấy chunk data trong WAV")
+
+    try:
+        with sf.SoundFile(str(path)) as sf_obj:
+            frames = int(sf_obj.frames)
+            sr = int(sf_obj.samplerate)
+            channels = int(sf_obj.channels)
+            if frames <= 0 or sr <= 0:
+                raise MediaValidationError(path, "wav", f"frames={frames}, samplerate={sr}")
+            tail_n = min(frames, 1024)
+            sf_obj.seek(frames - tail_n)
+            tail = sf_obj.read(tail_n, dtype="float32")
+            if len(tail) < tail_n:
+                raise MediaValidationError(path, "wav", f"Không đọc đủ mẫu cuối WAV ({len(tail)}/{tail_n})")
+    except MediaValidationError:
+        raise
+    except Exception as exc:
+        raise MediaValidationError(path, "wav", f"soundfile không đọc được: {exc}") from exc
+
+    return {"kind": "wav", "duration": frames / float(sr), "frames": frames, "samplerate": sr, "channels": channels}
+
+
+def validate_media(
+    media_path: str | Path,
+    kind: str = "auto",
+    expect_video: bool = True,
+    expect_audio: bool = True,
+    full_decode: bool = False,
+) -> Dict[str, Any]:
+    """Xác thực hợp đồng media theo định dạng (WAV/MP4/Image/JSON/File) tại ranh giới publish hoặc resume."""
+    p = Path(media_path)
+    resolved_kind = _infer_media_kind(p) if kind == "auto" else kind
+    if not p.exists():
+        raise MediaValidationError(p, resolved_kind, "File không tồn tại")
+    size = p.stat().st_size
+    if size == 0:
+        raise MediaValidationError(p, resolved_kind, "File 0 byte")
+
+    if resolved_kind == "wav":
+        info = _validate_wav_structure(p)
+        probe = probe_media(p, strict=True)
+        audio_streams = [s for s in probe.get("streams", []) if s.get("codec_type") == "audio"]
+        if not audio_streams:
+            raise MediaValidationError(p, "wav", "ffprobe không thấy audio stream")
+        return info
+
+    if resolved_kind == "audio":
+        probe = probe_media(p, strict=True)
+        audio_streams = [s for s in probe.get("streams", []) if s.get("codec_type") == "audio"]
+        if not audio_streams or probe["duration"] <= 0:
+            raise MediaValidationError(p, "audio", "Thiếu audio stream hợp lệ hoặc duration <= 0")
+        return {"kind": "audio", "duration": probe["duration"], "streams": probe["streams"]}
+
+    if resolved_kind == "image":
+        from PIL import Image
+
+        try:
+            with Image.open(p) as img:
+                img.load()
+                w, h = img.size
+                if w <= 0 or h <= 0:
+                    raise MediaValidationError(p, "image", f"Kích thước ảnh không hợp lệ: {w}x{h}")
+                return {"kind": "image", "width": w, "height": h, "format": img.format}
+        except MediaValidationError:
+            raise
+        except Exception as exc:
+            raise MediaValidationError(p, "image", f"Không decode được ảnh: {exc}") from exc
+
+    if resolved_kind == "mp4":
+        probe = probe_media(p, strict=True)
+        streams = probe.get("streams", [])
+        v_streams = [s for s in streams if s.get("codec_type") == "video"]
+        a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+        if expect_video and not v_streams:
+            raise MediaValidationError(p, "mp4", "Thiếu video stream bắt buộc")
+        if expect_audio and not a_streams:
+            raise MediaValidationError(p, "mp4", "Thiếu audio stream bắt buộc")
+        if probe["duration"] <= 0:
+            raise MediaValidationError(p, "mp4", f"Duration không hợp lệ: {probe['duration']}")
+        if expect_video:
+            w = int(v_streams[0].get("width") or 0)
+            h = int(v_streams[0].get("height") or 0)
+            if w <= 0 or h <= 0:
+                raise MediaValidationError(p, "mp4", f"Kích thước video stream không hợp lệ: {w}x{h}")
+        if full_decode:
+            proc = subprocess.run(
+                ["ffmpeg", "-v", "error", "-xerror", "-i", str(p), "-f", "null", "-"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            if proc.returncode != 0 or proc.stderr.strip():
+                tail = "\n".join(proc.stderr.splitlines()[-15:])
+                raise MediaValidationError(p, "mp4", f"Full decode lỗi (code {proc.returncode}): {tail}")
+        return {
+            "kind": "mp4",
+            "duration": probe["duration"],
+            "video_streams": len(v_streams),
+            "audio_streams": len(a_streams),
+            "streams": streams,
+        }
+
+    if resolved_kind == "json":
+        try:
+            json.loads(p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise MediaValidationError(p, "json", f"JSON không hợp lệ: {exc}") from exc
+        return {"kind": "json", "size": size}
+
+    return {"kind": "file", "size": size}
+
+
+@contextmanager
+def staged_output(
+    final_path: str | Path,
+    kind: str = "auto",
+    expect_video: bool = True,
+    expect_audio: bool = True,
+    full_decode: bool = False,
+) -> Iterator[Path]:
+    """Ghi ra file staging cùng thư mục, cùng suffix, tên riêng theo attempt; kiểm media đạt mới os.replace."""
+    target = Path(final_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    attempt_id = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    staging = target.parent / f".staging_{target.stem}_{attempt_id}{target.suffix}"
+    try:
+        yield staging
+        validate_media(
+            staging,
+            kind=kind,
+            expect_video=expect_video,
+            expect_audio=expect_audio,
+            full_decode=full_decode,
+        )
+        os.replace(staging, target)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+    finally:
+        if staging.exists():
+            staging.unlink(missing_ok=True)
+
+
+@contextmanager
+def attempt_temp_dir(parent_dir: str | Path, prefix: str = "attempt") -> Iterator[Path]:
+    """Tạo thư mục tạm riêng biệt cho từng attempt (không đụng tên cố định) và tự dọn sạch khi kết thúc."""
+    parent = Path(parent_dir)
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp = parent / f".tmp_{prefix}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        yield tmp
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def probe_duration(media_path: str | Path, strict: bool = False) -> float:
     """Đo thời lượng thực (giây) của file audio/video bằng ffprobe."""
+    if strict:
+        return float(probe_media(media_path, strict=True)["duration"])
     cmd = [
         "ffprobe", "-v", "error",
         "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1",
         str(media_path),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0 or not res.stdout.strip():
         return 0.0
     try:

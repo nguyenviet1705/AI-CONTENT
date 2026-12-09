@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .colab_env import find_font, get_video_encoder_args, probe_duration, run_ffmpeg
+from .colab_env import (
+    attempt_temp_dir,
+    find_font,
+    get_video_encoder_args,
+    probe_duration,
+    run_ffmpeg,
+    staged_output,
+)
 from .script_parser import fmt_yt_time
 
 
@@ -36,6 +42,7 @@ def build_ass_subtitles(
     box_bg: bool = True,
 ) -> Path:
     """Tạo file phụ đề .ass đẹp, hỗ trợ dấu tiếng Việt sắc nét cho cả 9:16 và 16:9."""
+    out_ass = Path(out_ass)
     out_ass.parent.mkdir(parents=True, exist_ok=True)
     border_style = 4 if box_bg else 1
     back_color = "&H90000000" if box_bg else "&H80000000"
@@ -72,6 +79,11 @@ def _escape_ffmpeg_path(p: Path) -> str:
     return str(p.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
 
+def _concat_entry(p: Path) -> str:
+    escaped = str(p.resolve()).replace("'", "'\\''")
+    return f"file '{escaped}'"
+
+
 # ==============================================================================
 # 2. LUỒNG 2: DỰNG VIDEO KINH DỊ POV (SLOW ZOOM + FILM GRAIN/CCTV + COMPILATION)
 # ==============================================================================
@@ -88,69 +100,68 @@ def render_horror_video(
     cctv_label: str = "CAM-04  B2-PARKING",
     prefer_nvenc: bool = True,
 ) -> Path:
-    """Dựng video kinh dị 16:9 từ 3–5 ảnh POV có chuyển động chậm Ken Burns mượt + hiệu ứng không khí."""
+    """Dựng video kinh dị 16:9 (staging theo attempt + probe trước khi replace master)."""
+    out_mp4 = Path(out_mp4)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = out_mp4.parent / "_tmp_clips"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
     enc_args = get_video_encoder_args(prefer_nvenc=prefer_nvenc, crf=20)
     font_path = find_font(workspace_root, bold=True)
 
-    clip_paths: List[Path] = []
-    for idx, sc in enumerate(scene_timeline):
-        img_path = Path(sc["image_path"])
-        dur = max(1.0, float(sc["duration"]))
-        frames = max(fps, int(round(dur * fps)))
-        clip_out = tmp_dir / f"scene_{idx:02d}.mp4"
+    with attempt_temp_dir(out_mp4.parent, prefix="horror_clips") as tmp_dir:
+        clip_paths: List[Path] = []
+        for idx, sc in enumerate(scene_timeline):
+            img_path = Path(sc["image_path"])
+            dur = max(1.0, float(sc["duration"]))
+            frames = max(fps, int(round(dur * fps)))
+            clip_out = tmp_dir / f"scene_{idx:02d}.mp4"
 
-        # Upscale trước khi zoompan giúp triệt tiêu hiện tượng giật pixel trên FFmpeg
-        zoom_step = 0.08 / max(1, frames)
-        if idx % 2 == 0:
-            zp = f"zoompan=z='min(zoom+{zoom_step:.7f},1.08)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={width}x{height}:fps={fps}"
-        else:
-            zp = f"zoompan=z='if(lte(on,1),1.08,max(1.00,zoom-{zoom_step:.7f}))':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={width}x{height}:fps={fps}"
+            zoom_step = 0.08 / max(1, frames)
+            if idx % 2 == 0:
+                zp = f"zoompan=z='min(zoom+{zoom_step:.7f},1.08)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={width}x{height}:fps={fps}"
+            else:
+                zp = f"zoompan=z='if(lte(on,1),1.08,max(1.00,zoom-{zoom_step:.7f}))':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={width}x{height}:fps={fps}"
 
-        vfilters = [
-            f"scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase,crop={width * 2}:{height * 2}",
-            zp,
-            "vignette=PI/4",
-            f"fade=t=in:st=0:d=0.9,fade=t=out:st={max(0.2, dur - 0.9):.3f}:d=0.9",
-        ]
-        if overlay_mode == "film_grain":
-            vfilters.append("noise=alls=7:allf=t+u,eq=contrast=1.04:brightness=-0.02")
-        elif overlay_mode == "cctv":
-            vfilters.append("noise=alls=11:allf=t+u,hue=s=0.35,eq=contrast=1.12")
-            if font_path:
-                fp = _escape_ffmpeg_path(font_path)
-                vfilters.append(
-                    f"drawtext=fontfile='{fp}':text='● REC  {cctv_label}':"
-                    f"fontcolor=white@0.85:fontsize=24:x=36:y=28:box=1:boxcolor=black@0.45:boxborderw=8"
-                )
+            vfilters = [
+                f"scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase,crop={width * 2}:{height * 2}",
+                zp,
+                "vignette=PI/4",
+                f"fade=t=in:st=0:d=0.9,fade=t=out:st={max(0.2, dur - 0.9):.3f}:d=0.9",
+            ]
+            if overlay_mode == "film_grain":
+                vfilters.append("noise=alls=7:allf=t+u,eq=contrast=1.04:brightness=-0.02")
+            elif overlay_mode == "cctv":
+                vfilters.append("noise=alls=11:allf=t+u,hue=s=0.35,eq=contrast=1.12")
+                if font_path:
+                    fp = _escape_ffmpeg_path(font_path)
+                    vfilters.append(
+                        f"drawtext=fontfile='{fp}':text='● REC  {cctv_label}':"
+                        f"fontcolor=white@0.85:fontsize=24:x=36:y=28:box=1:boxcolor=black@0.45:boxborderw=8"
+                    )
 
-        cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-loop", "1", "-i", str(img_path),
-            "-vf", ",".join(vfilters),
-            "-t", f"{dur:.3f}",
-            *enc_args,
-            "-an", str(clip_out),
-        ]
-        run_ffmpeg(cmd, f"HorrorScene_{idx:02d}")
-        clip_paths.append(clip_out)
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-loop", "1", "-i", str(img_path),
+                "-vf", ",".join(vfilters),
+                "-t", f"{dur:.3f}",
+                *enc_args,
+                "-an", str(clip_out),
+            ]
+            run_ffmpeg(cmd, f"HorrorScene_{idx:02d}")
+            clip_paths.append(clip_out)
 
-    # Nối tất cả clip mượt rồi ghép audio master 4-track
-    concat_file = tmp_dir / "clips.txt"
-    concat_file.write_text(
-        "\n".join(f"file '{str(p.resolve())}'" for p in clip_paths), encoding="utf-8"
-    )
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "concat", "-safe", "0", "-i", str(concat_file),
-        "-i", str(audio_wav),
-        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-        "-shortest", "-movflags", "+faststart",
-        str(out_mp4),
-    ]
-    run_ffmpeg(cmd, "HorrorFinalMux")
+        concat_file = tmp_dir / "clips.txt"
+        concat_file.write_text("\n".join(_concat_entry(p) for p in clip_paths), encoding="utf-8")
+
+        with staged_output(out_mp4, kind="mp4", expect_video=True, expect_audio=True) as staged_mp4:
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                "-i", str(audio_wav),
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                "-shortest", "-movflags", "+faststart",
+                str(staged_mp4),
+            ]
+            run_ffmpeg(cmd, "HorrorFinalMux")
+
     print(f"[VIDEO] ✓ Đã xuất video Kinh Dị hoàn chỉnh: {out_mp4} ({probe_duration(out_mp4)/60:.1f} phút)")
     return out_mp4
 
@@ -160,34 +171,40 @@ def build_compilation_video(
     out_mp4: Path,
     chapters_txt: Path,
 ) -> Path:
-    """Ghép 4–5 tập kinh dị thành 1 video Tổng hợp 45–60 phút + tự sinh mốc YouTube Chapters."""
+    """Ghép 4–5 tập kinh dị thành 1 video Tổng hợp 45–60 phút (staging MP4 bảo toàn file cũ)."""
+    out_mp4 = Path(out_mp4)
+    chapters_txt = Path(chapters_txt)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    concat_file = out_mp4.with_suffix(".concat.txt")
     lines = []
     chapter_lines = []
     cursor = 0.0
 
     for title, mp4 in episode_mp4s:
+        mp4 = Path(mp4)
         if not mp4.exists():
             continue
-        dur = probe_duration(mp4)
+        dur = probe_duration(mp4, strict=True)
         chapter_lines.append(f"{fmt_yt_time(cursor)} {title}")
         cursor += dur
-        lines.append(f"file '{str(mp4.resolve())}'")
+        lines.append(_concat_entry(mp4))
 
     if not lines:
         raise ValueError("Không có file MP4 hợp lệ để ghép Compilation.")
 
-    concat_file.write_text("\n".join(lines), encoding="utf-8")
-    chapters_txt.write_text("\n".join(chapter_lines) + "\n", encoding="utf-8")
+    with attempt_temp_dir(out_mp4.parent, prefix="compilation") as tmp_dir:
+        concat_file = tmp_dir / "concat.txt"
+        concat_file.write_text("\n".join(lines), encoding="utf-8")
 
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "concat", "-safe", "0", "-i", str(concat_file),
-        "-c", "copy", "-movflags", "+faststart",
-        str(out_mp4),
-    ]
-    run_ffmpeg(cmd, "BuildCompilation")
+        with staged_output(out_mp4, kind="mp4", expect_video=True, expect_audio=True) as staged_mp4:
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", str(concat_file),
+                "-c", "copy", "-movflags", "+faststart",
+                str(staged_mp4),
+            ]
+            run_ffmpeg(cmd, "BuildCompilation")
+
+    chapters_txt.write_text("\n".join(chapter_lines) + "\n", encoding="utf-8")
     print(f"[COMPILATION] ✓ Đã ghép {len(lines)} tập ({cursor/60:.1f} phút) + xuất {chapters_txt.name}")
     return out_mp4
 
@@ -202,15 +219,16 @@ def render_remake_mode_a_video(
     sub_segments: List[Dict[str, Any]],
     out_mp4: Path,
     workspace_root: Path,
-    aspect: str = "9:16",              # '9:16' (Shorts/TikTok/Reels) hoặc '16:9' (YouTube dài)
-    hardsub_clean_mode: str = "blur_bottom",  # 'blur_bottom' | 'crop_zoom' | 'none'
-    blur_height_ratio: float = 0.16,   # Che vùng 16% đáy chứa chữ Trung cứng
+    aspect: str = "9:16",
+    hardsub_clean_mode: str = "blur_bottom",
+    blur_height_ratio: float = 0.16,
     channel_watermark: str = "",
     mirror_horizontal: bool = False,
     burn_subtitles: bool = True,
     prefer_nvenc: bool = True,
 ) -> Path:
-    """Biến đổi sâu video nguồn (Chế độ A): xóa/che chữ Trung, chỉnh màu, đổi khung 9:16/16:9, lồng âm sạch & phụ đề Việt."""
+    """Biến đổi video nguồn (Chế độ A) với staging & probe bảo toàn master cũ."""
+    out_mp4 = Path(out_mp4)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     enc_args = get_video_encoder_args(prefer_nvenc=prefer_nvenc, crf=20)
     font_path = find_font(workspace_root, bold=True)
@@ -231,23 +249,19 @@ def render_remake_mode_a_video(
             font_size=sub_size, margin_v=margin_v, box_bg=True,
         )
 
-    # Xây dựng FilterGraph Chế độ A
     fc_parts: List[str] = []
     prep_filters: List[str] = []
 
     if hardsub_clean_mode == "crop_zoom":
-        # Cắt bỏ phần chữ Trung ở đáy & zoom nhẹ ~10%
         keep_h = max(0.75, 1.0 - blur_height_ratio)
         prep_filters.append(f"crop=iw:ih*{keep_h:.3f}:0:0")
 
     if mirror_horizontal:
         prep_filters.append("hflip")
 
-    # Chỉnh màu nhẹ tạo diện mạo remake đồng nhất thương hiệu + clone khung cuối nếu audio Việt nhỉnh hơn 1-2s
     prep_filters.append("eq=contrast=1.05:saturation=1.08:brightness=0.01,tpad=stop_mode=clone:stop_duration=8")
 
     if aspect == "9:16":
-        # Đưa video ngang/dọc về 9:16 với nền mờ thẩm mỹ ở viền nếu video gốc là ngang
         fc_parts.append(
             f"[0:v]{','.join(prep_filters)},split=2[bg_src][fg_src];"
             f"[bg_src]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},boxblur=28:5,eq=brightness=-0.12[bg];"
@@ -288,20 +302,22 @@ def render_remake_mode_a_video(
     else:
         vmap = cur_label
 
-    audio_dur = probe_duration(mixed_audio_wav)
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(source_video),
-        "-i", str(mixed_audio_wav),
-        "-filter_complex", ";".join(fc_parts),
-        "-map", vmap, "-map", "1:a",
-        "-t", f"{audio_dur:.3f}",
-        *enc_args,
-        "-c:a", "aac", "-b:a", "192k",
-        "-movflags", "+faststart",
-        str(out_mp4),
-    ]
-    run_ffmpeg(cmd, "RemakeModeARender")
+    audio_dur = probe_duration(mixed_audio_wav, strict=True)
+    with staged_output(out_mp4, kind="mp4", expect_video=True, expect_audio=True) as staged_mp4:
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(source_video),
+            "-i", str(mixed_audio_wav),
+            "-filter_complex", ";".join(fc_parts),
+            "-map", vmap, "-map", "1:a",
+            "-t", f"{audio_dur:.3f}",
+            *enc_args,
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(staged_mp4),
+        ]
+        run_ffmpeg(cmd, "RemakeModeARender")
+
     print(f"[VIDEO] ✓ Đã xuất video Remake Chế độ A ({aspect}) -> {out_mp4}")
     return out_mp4
 
@@ -317,15 +333,16 @@ def render_audiobook_video(
     workspace_root: Path,
     book_title: str,
     subtitle_line: str = "Truyện Audio Nghe Đêm",
-    template: str = "A_wave",  # 'A_wave' (ảnh + sóng âm cực đẹp & nhanh) | 'A_still' (nhanh nhất cho video >2h)
+    template: str = "A_wave",
     width: int = 1280,
     height: int = 720,
     fps: int = 24,
     prefer_nvenc: bool = True,
 ) -> Path:
-    """Dựng video Audiobook 16:9 tốc độ cao trên Colab T4 NVENC."""
+    """Dựng video Audiobook 16:9 với staging & probe bảo toàn master cũ."""
+    out_mp4 = Path(out_mp4)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    dur = probe_duration(audio_wav)
+    dur = probe_duration(audio_wav, strict=True)
     enc_args = get_video_encoder_args(prefer_nvenc=prefer_nvenc, crf=22)
     font_bold = find_font(workspace_root, bold=True)
     font_reg = find_font(workspace_root, bold=False) or font_bold
@@ -353,39 +370,38 @@ def render_audiobook_video(
     if draw_texts:
         bg_chain += "," + ",".join(draw_texts)
 
-    if template == "A_still":
-        # Chế độ siêu nhẹ: render 1fps tĩnh -> xuất video 2 tiếng chỉ tốn ~45 giây!
-        cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-loop", "1", "-framerate", "1", "-i", str(cover_image),
-            "-i", str(audio_wav),
-            "-vf", bg_chain,
-            "-t", f"{dur:.3f}",
-            *enc_args, "-r", "1",
-            "-c:a", "aac", "-b:a", "160k",
-            "-shortest", "-movflags", "+faststart",
-            str(out_mp4),
-        ]
-    else:
-        # Chế độ A_wave: Ảnh bìa + thanh sóng âm thanh mượt chạy theo giọng đọc
-        fc = (
-            f"[0:v]{bg_chain}[bg];"
-            f"[1:a]showwaves=s={width - 180}x82:mode=cline:rate={fps}:colors=0xFFE082@0.85[wave];"
-            f"[bg][wave]overlay=90:{height - 102}:shortest=1[vout]"
-        )
-        cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-loop", "1", "-framerate", str(fps), "-i", str(cover_image),
-            "-i", str(audio_wav),
-            "-filter_complex", fc,
-            "-map", "[vout]", "-map", "1:a",
-            "-t", f"{dur:.3f}",
-            *enc_args,
-            "-c:a", "aac", "-b:a", "160k",
-            "-movflags", "+faststart",
-            str(out_mp4),
-        ]
+    with staged_output(out_mp4, kind="mp4", expect_video=True, expect_audio=True) as staged_mp4:
+        if template == "A_still":
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-loop", "1", "-framerate", "1", "-i", str(cover_image),
+                "-i", str(audio_wav),
+                "-vf", bg_chain,
+                "-t", f"{dur:.3f}",
+                *enc_args, "-r", "1",
+                "-c:a", "aac", "-b:a", "160k",
+                "-shortest", "-movflags", "+faststart",
+                str(staged_mp4),
+            ]
+        else:
+            fc = (
+                f"[0:v]{bg_chain}[bg];"
+                f"[1:a]showwaves=s={width - 180}x82:mode=cline:rate={fps}:colors=0xFFE082@0.85[wave];"
+                f"[bg][wave]overlay=90:{height - 102}:shortest=1[vout]"
+            )
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-loop", "1", "-framerate", str(fps), "-i", str(cover_image),
+                "-i", str(audio_wav),
+                "-filter_complex", fc,
+                "-map", "[vout]", "-map", "1:a",
+                "-t", f"{dur:.3f}",
+                *enc_args,
+                "-c:a", "aac", "-b:a", "160k",
+                "-movflags", "+faststart",
+                str(staged_mp4),
+            ]
+        run_ffmpeg(cmd, "AudiobookRender")
 
-    run_ffmpeg(cmd, "AudiobookRender")
     print(f"[VIDEO] ✓ Đã xuất video Audiobook ({dur/60:.1f} phút) -> {out_mp4}")
     return out_mp4

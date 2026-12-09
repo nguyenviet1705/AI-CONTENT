@@ -6,7 +6,7 @@ import textwrap
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .colab_env import find_font, free_vram
+from .colab_env import find_font, free_vram, staged_output
 
 
 DEFAULT_HORROR_STYLE = (
@@ -81,7 +81,8 @@ class SDXLLightningGenerator:
         if image.size != (1280, 720):
             from PIL import Image
             image = image.resize((1280, 720), Image.Resampling.LANCZOS)
-        image.save(str(out_path), quality=95)
+        with staged_output(out_path, kind="image") as staged_img:
+            image.save(str(staged_img), quality=95)
         print(f"[IMG] ✓ Đã tạo ảnh: {out_path.name}")
         return out_path
 
@@ -103,7 +104,8 @@ def create_fallback_dark_bg(out_path: Path, accent_rgb: Tuple[int, int, int] = (
         t = 1.0 - (r / 650.0)
         col = tuple(int(8 + c * t * 0.85) for c in accent_rgb)
         draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=col)
-    img.save(str(out_path))
+    with staged_output(out_path, kind="image") as staged_img:
+        img.save(str(staged_img))
     return out_path
 
 
@@ -184,9 +186,11 @@ def make_thumbnail(
         draw.text((x, y), ln, font=font, fill=fill_col, stroke_width=7, stroke_fill=(0, 0, 0))
         y += lh + 18
 
-    img.save(str(out_path), quality=95)
+    with staged_output(out_path, kind="image") as staged_img:
+        img.save(str(staged_img), quality=95)
 
     preview_path = out_path.with_name(f"{out_path.stem}_preview_320px.png")
-    img.resize((320, 180), Image.Resampling.LANCZOS).save(str(preview_path))
+    with staged_output(preview_path, kind="image") as staged_prev:
+        img.resize((320, 180), Image.Resampling.LANCZOS).save(str(staged_prev))
     print(f"[THUMB] ✓ Đã tạo Thumbnail 1280x720 + bản test nhỏ 320px -> {out_path.name}")
     return out_path, preview_path

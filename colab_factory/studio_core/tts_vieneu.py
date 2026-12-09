@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .colab_env import free_vram, probe_duration, run_ffmpeg
+from .colab_env import attempt_temp_dir, free_vram, probe_duration, run_ffmpeg, staged_output
 
 SAMPLE_RATE = 48000
 
@@ -175,9 +175,10 @@ class VieNeuEngine:
 def make_silence_wav(out_path: Path, duration_sec: float, sr: int = SAMPLE_RATE) -> Path:
     import soundfile as sf
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path = Path(out_path)
     n = max(1, int(round(duration_sec * sr)))
-    sf.write(str(out_path), np.zeros(n, dtype=np.float32), sr, subtype="PCM_16")
+    with staged_output(out_path, kind="wav") as staged_wav:
+        sf.write(str(staged_wav), np.zeros(n, dtype=np.float32), sr, subtype="PCM_16")
     return out_path
 
 
@@ -189,7 +190,8 @@ def apply_voice_fx(
     radio_fx: bool = False,
 ) -> Path:
     """Chỉnh nhẹ tốc độ, cao độ trầm (kinh dị) hoặc áp hiệu ứng điện thoại/băng ghi âm (radio)."""
-    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    in_wav = Path(in_wav)
+    out_wav = Path(out_wav)
     filters: List[str] = []
 
     if abs(pitch_semitones) > 0.01:
@@ -210,17 +212,19 @@ def apply_voice_fx(
 
     if not filters:
         if in_wav != out_wav:
-            run_ffmpeg(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(in_wav), "-ar", str(SAMPLE_RATE), "-ac", "1", str(out_wav)], "CopyWAV")
+            with staged_output(out_wav, kind="wav") as staged_wav:
+                run_ffmpeg(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(in_wav), "-ar", str(SAMPLE_RATE), "-ac", "1", str(staged_wav)], "CopyWAV")
         return out_wav
 
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", str(in_wav),
-        "-af", ",".join(filters),
-        "-ar", str(SAMPLE_RATE), "-ac", "1",
-        str(out_wav),
-    ]
-    run_ffmpeg(cmd, "VoiceFX")
+    with staged_output(out_wav, kind="wav") as staged_wav:
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(in_wav),
+            "-af", ",".join(filters),
+            "-ar", str(SAMPLE_RATE), "-ac", "1",
+            str(staged_wav),
+        ]
+        run_ffmpeg(cmd, "VoiceFX")
     return out_wav
 
 
@@ -251,19 +255,22 @@ def fit_audio_to_slot(
 
 
 def concat_wavs(wav_paths: List[Path], out_wav: Path) -> Path:
-    """Nối danh sách file WAV (cùng 48kHz mono) cực nhanh không suy hao."""
+    """Nối danh sách file WAV (cùng 48kHz mono) qua staging nguyên tử không suy hao."""
+    out_wav = Path(out_wav)
     out_wav.parent.mkdir(parents=True, exist_ok=True)
-    list_file = out_wav.with_suffix(".concat.txt")
     lines = []
     for p in wav_paths:
-        escaped = str(p.resolve()).replace("'", "'\\''")
+        escaped = str(Path(p).resolve()).replace("'", "'\\''")
         lines.append(f"file '{escaped}'")
-    list_file.write_text("\n".join(lines), encoding="utf-8")
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "concat", "-safe", "0", "-i", str(list_file),
-        "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le",
-        str(out_wav),
-    ]
-    run_ffmpeg(cmd, "ConcatWAV")
+    with attempt_temp_dir(out_wav.parent, prefix="concat_wav") as tmp_dir:
+        list_file = tmp_dir / "concat.txt"
+        list_file.write_text("\n".join(lines), encoding="utf-8")
+        with staged_output(out_wav, kind="wav") as staged_wav:
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", str(list_file),
+                "-ar", str(SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le",
+                str(staged_wav),
+            ]
+            run_ffmpeg(cmd, "ConcatWAV")
     return out_wav
