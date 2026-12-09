@@ -45,7 +45,11 @@ Hệ thống này được thiết kế tối ưu cho **Google Colab Free (GPU T
 
 ## 4. Mẹo sống sót mượt mà trên Google Colab Free
 
-1. **Rớt mạng / hết phiên Colab không mất công:** Mọi bước (ASR, TTS từng đoạn/từng chương, tạo ảnh POV, dựng phim) đều tự ghi checkpoint vào Google Drive. Mở lại Notebook chỉ cần chạy **Bước 0 + Cấu hình** rồi chạy tiếp đúng bước đang dở.
+1. **Rớt mạng / hết phiên Colab không mất công (Checkpoint v2 & bảo toàn master):**
+   - Mọi bước (ASR, TTS, ảnh POV, trộn âm, dựng MP4) ghi `checkpoint.json` (schema v2) kèm **fingerprint SHA-256** đầu vào + cấu hình và xác thực media trước khi publish. Khi bạn sửa kịch bản, bản dịch, giọng, tốc độ hoặc seed, hệ thống tự động nhận biết để chạy lại đúng phần bị ảnh hưởng; nếu giữ nguyên đầu vào, lần chạy lại sẽ cache hit.
+   - Các file MP4/WAV được dựng vào file `.staging_*` riêng theo attempt, kiểm stream bằng `ffprobe`/header trước khi `os.replace` nên lỗi hoặc ngắt FFmpeg giữa chừng **không ghi đè hỏng bản master cũ**.
+   - **Quy tắc một writer mỗi job:** Chỉ chạy 1 phiên notebook trên cùng 1 thư mục `JOB_DIR` tại một thời điểm (khóa cục bộ `JobWriterLock` đã kiểm thử; đa phiên trên Google Drive FUSE chưa được xác minh cho tới thực nghiệm E1). Nếu muốn chạy song song, hãy đặt `JOB_NAME` / `EPISODE_ID` / `BOOK_JOB_NAME` khác nhau.
+   - Kiểm thử hồi quy nhanh (CPU): chạy `python -B colab_factory/tests/run_regression.py`.
 2. **Khi Colab Free báo hết quota GPU trong ngày:**
    - **Dự phòng #1 (Miễn phí 30 giờ GPU/tuần):** Upload `colab_factory` lên **Kaggle Notebook** (bật Accelerator: `GPU T4 x2`). Toàn bộ `studio_core/` đã viết sẵn tự nhận diện môi trường Kaggle!
    - **Dự phòng #2 (Offline ngay trên Windows):** Mở phần mềm [VieNeuTTS.exe](file:///c:/AI-CONTENT/VieNeuTTS/VieNeuTTS/VieNeuTTS.exe) đã có sẵn trong máy để render trước file giọng đọc WAV.
