@@ -35,17 +35,40 @@ class SDXLLightningGenerator:
         repo = "ByteDance/SDXL-Lightning"
         ckpt = "sdxl_lightning_4step_unet.safetensors"
 
-        print("[IMG] Đang nạp SDXL-Lightning 4-step (FP16) tối ưu cho Colab Free T4...")
-        unet = UNet2DConditionModel.from_config(base, subfolder="unet").to("cuda", torch.float16)
-        unet.load_state_dict(load_file(hf_hub_download(repo, ckpt), device="cuda"))
+        print("[IMG] Đang nạp SDXL-Lightning 4-step (FP16, chế độ tiết kiệm RAM cho Colab Free T4)...")
+        free_vram("Pre-SDXL")
+        ckpt_path = hf_hub_download(repo, ckpt)
+        unet_config = UNet2DConditionModel.load_config(base, subfolder="unet")
+        # Khởi tạo khung UNet trên meta device (0 byte CPU RAM) rồi gán thẳng trọng số FP16 lên GPU
+        # để tránh lỗi tràn 12.7GB RAM hệ thống trên Colab Free (from_config mặc định cấp phát ~10.3GB FP32 trên CPU).
+        with torch.device("meta"):
+            unet = UNet2DConditionModel.from_config(unet_config)
+        state_dict = load_file(ckpt_path, device="cuda")
+        unet.load_state_dict(state_dict, assign=True)
+        del state_dict
+        free_vram("SDXL-UNet")
+        for name, buf in list(unet.named_buffers()):
+            if getattr(buf, "is_meta", False):
+                parts = name.split(".")
+                mod = unet
+                for part in parts[:-1]:
+                    mod = getattr(mod, part)
+                setattr(mod, parts[-1], torch.zeros(buf.shape, dtype=torch.float16, device="cuda"))
+        unet = unet.to(device="cuda", dtype=torch.float16)
 
         self.pipe = StableDiffusionXLPipeline.from_pretrained(
-            base, unet=unet, torch_dtype=torch.float16, variant="fp16"
+            base,
+            unet=unet,
+            torch_dtype=torch.float16,
+            variant="fp16",
+            use_safetensors=True,
+            low_cpu_mem_usage=True,
         ).to("cuda")
         self.pipe.scheduler = EulerDiscreteScheduler.from_config(
             self.pipe.scheduler.config, timestep_spacing="trailing"
         )
         self.pipe.enable_attention_slicing()
+        self.pipe.enable_vae_slicing()
         self.pipe.enable_vae_tiling()
         print("[IMG] ✓ SDXL-Lightning sẵn sàng!")
 
