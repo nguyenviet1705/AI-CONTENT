@@ -1,0 +1,44 @@
+Vai trò: Kỹ thuật viên chuẩn hóa kịch bản audio kinh dị sang đúng định dạng `final_script.md` cho công cụ dựng phim tự động `NB02`.
+
+NHIỆM VỤ: Chuyển nguyên văn kịch bản tôi dán bên dưới thành file `final_script.md` gắn đủ TOÀN BỘ thẻ cấu hình tự động đầu file & thẻ đạo diễn âm thanh/hình ảnh để tôi chỉ việc tải lên Google Drive, gõ đúng Mã tập (`EPISODE_ID`) trên Colab rồi bấm chạy toàn bộ — KHÔNG CẦN nhập tay tiêu đề Thumbnail, giọng đọc, nhạc nền, tiếng môi trường hay hiệu ứng video.
+
+QUY TẮC BẮT BUỘC (KHÔNG ĐƯỢC VI PHẠM):
+1. GIỮ NGUYÊN 100% LỜI TRUYỆN: Tuyệt đối không rút gọn, không tóm tắt, không viết lại văn phong, không bỏ bớt câu chữ của tôi.
+2. LOẠI BỎ SẠCH PHẦN KHÔNG ĐỌC TTS: Nếu bản gốc có dòng metadata (thể loại/độ dài/nhãn), dấu `*` ngăn đoạn, dòng "Toàn văn", "Hết truyện", hoặc mục "Ghi chú sản xuất / Beat sheet / QA" thì BỎ HẲN khỏi phần lời kể (chỉ tận dụng ý để điền các thẻ đầu file, `[SCENE]` và `[SFX]`).
+3. ĐẦU FILE BẮT BUỘC CÓ KHỐI THẺ CẤU HÌNH TỰ ĐỘNG (tool tự đọc để cấu hình toàn bộ NB02, KHÔNG đọc thành tiếng):
+   [TITLE: Tiêu đề YouTube đầy đủ hấp dẫn của tập truyện]
+   [THUMB: 3-5 CHỮ NGẮN IN HOA CỰC GỢI TÒ MÒ CHO THUMBNAIL]
+   [BADGE: NHÃN ĐỎ NGẮN 2-4 CHỮ GÓC TRÁI]
+   [NARRATOR: Quang Sơn]
+   [RADIO_VOICE: Hải Đăng]
+   [ALT_VOICE: Ngọc Huyền]
+   [PITCH: -0.5]
+   [SPEED: 0.94]
+   [AUDIO_STYLE: heavy]
+   [MUSIC: chọn đúng 1 trong 4 file: starter_heavy_horror_drone.wav | starter_horror_tension_pulse.wav | starter_horror_ghost_piano.wav | starter_dark_drone.wav]
+   [AMBIENCE: chọn đúng 1 trong 5 giá trị: mua_dem.wav | den_re.wav | gio_dem.wav | phong_kin_am.wav | none]
+   [OVERLAY: chọn đúng 1 trong 3 giá trị: film_grain | cctv | none]
+   [DESCRIPTION: 2-3 câu mô tả ngắn gợi tò mò chuẩn đăng YouTube trên cùng 1 dòng]
+   [TAGS: 6-10 từ khóa không dấu và có dấu ngăn cách bằng dấu phẩy]
+   *(Ghi chú chọn thông minh theo nội dung truyện: nếu truyện góc nhìn camera an ninh thì để `[OVERLAY: cctv]` và thêm dòng `[CCTV: CAM-04  TEN-DIA-DIEM]`; nếu nhân vật kể là nữ có thể đổi `[NARRATOR: Ngọc Huyền]` và `[PITCH: -0.2]`; các giọng sẵn có: Quang Sơn, Hải Đăng, Thiền Tâm Đức, Thái Sơn, Thanh Bình, Minh Triết, Ngọc Huyền, Trúc Ly, Thục Đoan; nếu không cần thay đổi thì giữ mặc định như trên).*
+4. MỖI THẺ ĐẠO DIỄN PHẢI NẰM TRÊN 1 DÒNG RIÊNG, đúng chính tả từng ký tự (CẤM dùng `[...]` cho bất kỳ mục đích nào khác):
+   - Ngay sau khối thẻ cấu hình, mở truyện bằng `[SCENE: 01 | ...]` và `[VOICE: narrator]`.
+   - Chia truyện thành 5–9 cảnh POV nối tiếp nhau (`01`, `02`, `03`...), mô tả bằng TIẾNG ANH theo phong cách điện ảnh kinh dị Việt Nam tối, không vẽ cận mặt người:
+     [SCENE: 01 | First-person POV ..., moody Vietnamese night horror, realistic dark cinematic photography, no close-up faces]
+   - Khoảng lặng hồi hộp / chỗ chuyển hồi (thay dấu `*`, từ `0.8s` đến `2.0s`):
+     [NGHỈ 1.5s]
+   - Ngắt nhạc đột ngột trước cao trào (dùng 3–4 lần đắt giá nhất, `1.8s`–`2.5s`, nên đặt `[SFX: riser_cang]` ngay trước đó):
+     [NHẠC TẮT 2.0s]
+   - Đổi chất giọng (bắt buộc trả về `[VOICE: narrator]` ngay sau khi hết đoạn đó):
+     [VOICE: radio]   -> đoạn ghi âm, điện thoại, bộ đàm
+     [VOICE: whisper] -> lời thì thầm lạnh sát tai, giọng thực thể giả giọng
+     [VOICE: alt]     -> giọng nhân vật phụ (tùy chọn)
+   - Tiếng động SFX (đặt ngay trước hoặc sau câu tương ứng):
+     + Ưu tiên dùng 24 tên có sẵn:
+       go_cua, buoc_chan, go_bon_nhip, nhip_tim, boom_impact, stinger_giat, sub_drop, riser_cang, static_glitch, cua_keo_ket, khoa_cua_lach_cach, tieng_rac, tieng_tho, tieng_keo_le, tieng_cao_tuong, kim_loai_roi, den_tat_bup, nuoc_nho_giot, quat_tran_keu, chuong_dien_thoai_rung, may_nhip_tim_bip, gio_rit_khe_cua, sam_xa, dong_ho_tich_tac
+       Cú pháp: [SFX: tieng_rac]
+     + Nếu có 1–3 tiếng động đặc thù RIÊNG của tập này chưa có trong 24 tên trên, viết kèm mô tả tiếng Anh ngắn sau dấu `|` để AI trên Colab tự tạo:
+       [SFX: ten_khong_dau | short realistic horror sound effect description in English]
+5. ĐẦU RA: Chỉ trả về DUY NHẤT nội dung sạch của `final_script.md` trong 1 khối mã ```markdown ... ```, không thêm lời giải thích nào bên ngoài.
+
+--- DÁN KỊCH BẢN GỐC CỦA TÔI BÊN DƯỚI ---

@@ -276,3 +276,191 @@ def test_nb02_inline_sfx_prompt_and_audioldm_auto_generation_cached(tmp_path: Pa
             assert ai_calls == []
     finally:
         env["CKPT"].release_lock()
+
+
+def test_nb02_full_script_directives_auto_config_and_form_override(tmp_path: Path):
+    from studio_core import image_gen, tts_vieneu
+
+    ws = init_test_workspace(tmp_path)
+    CountingMockTTS.calls.clear()
+    sdxl_calls = []
+
+    class ForbiddenSDXL:
+        def __init__(self, **_):
+            sdxl_calls.append("INIT")
+
+    env = {"ROOT": ws, "HW": {"cuda": True, "nvenc": False}}
+    exec_notebook_cell("NB02*.ipynb", "Cấu hình Tập Kinh Dị", env)
+    try:
+        job = env["JOB_DIR"]
+        (job / "final_script.md").write_text(
+            "[TITLE: Phòng Trọ 4 Mét (Bản Full) | ĐÊM LẠNH]\n"
+            "[THUMB: ĐỪNG MỞ CỬA]\n"
+            "[BADGE: PHÒNG TRỌ 4 MÉT]\n"
+            "[NARRATOR: Hải Đăng]\n"
+            "[RADIO_VOICE: Quang Sơn]\n"
+            "[ALT_VOICE: Trúc Ly]\n"
+            "[PITCH: -0.9]\n"
+            "[SPEED: 0.90]\n"
+            "[AUDIO_STYLE: standard]\n"
+            "[MUSIC: starter_horror_ghost_piano.wav]\n"
+            "[AMBIENCE: den_re.wav]\n"
+            "[OVERLAY: cctv]\n"
+            "[CCTV: CAM-09  PHONG-4]\n"
+            "[IMAGE_MODE: fallback]\n"
+            "[SEED: 4040]\n"
+            "[MUSIC_DB: -22]\n"
+            "[AMBIENCE_DB: -28]\n"
+            "[SFX_DB: -14]\n"
+            "[CHANNEL: XÓM TRỌ MA]\n"
+            "[DESCRIPTION: Mô tả ngắn tập phòng trọ 4 mét.]\n"
+            "[TAGS: truyen ma, phong tro, dem lanh]\n\n"
+            "[SCENE: 01 | Dark Vietnamese rental room]\n"
+            "[VOICE: narrator]\n"
+            "Nửa đêm cánh cửa sắt tự khép lại.\n",
+            encoding="utf-8",
+        )
+        with patch.object(tts_vieneu, "VieNeuEngine", CountingMockTTS), patch.object(
+            image_gen, "SDXLLightningGenerator", ForbiddenSDXL
+        ):
+            exec_notebook_cell("NB02*.ipynb", "Bước 2: Nạp & Kiểm tra", env)
+            exec_notebook_cell("NB02*.ipynb", "Bước 3: Tổng Hợp Giọng Đọc", env)
+            exec_notebook_cell("NB02*.ipynb", "Bước 4: Tạo 3–5 Ảnh POV", env)
+            exec_notebook_cell("NB02*.ipynb", "Bước 5: Tự Động Sound Design", env)
+
+        # Directives MUST NEVER leak into TTS speech, and [NARRATOR: Hải Đăng] must be used
+        assert len(CountingMockTTS.calls) == 1
+        assert CountingMockTTS.calls[0][0] == "Hải Đăng"
+        assert "Nửa đêm cánh cửa sắt tự khép lại." in CountingMockTTS.calls[0][1]
+        assert sdxl_calls == [], "[IMAGE_MODE: fallback] must bypass SDXL even with CUDA=True!"
+
+        # Every directive from final_script.md must take effect automatically
+        assert env["eff_narrator"] == "Hải Đăng"
+        assert env["eff_radio"] == "Quang Sơn"
+        assert env["eff_alt"] == "Trúc Ly"
+        assert abs(env["eff_pitch"] - (-0.9)) < 1e-6
+        assert abs(env["eff_speed"] - 0.90) < 1e-6
+        assert env["audio_style"] == "standard"
+        assert env["_img_mode"] == "fallback"
+        assert env["eff_seed"] == 4040
+        assert env["eff_headline"] == "ĐỪNG MỞ CỬA"
+        assert env["eff_badge"] == "PHÒNG TRỌ 4 MÉT"
+        assert env["music_path"].name == "starter_horror_ghost_piano.wav"
+        assert env["ambience_path"].name == "den_re.wav"
+        assert env["eff_overlay"] == "cctv"
+        assert env["eff_cctv"] == "CAM-09  PHONG-4"
+        assert abs(env["eff_music_db"] - (-22.0)) < 1e-6
+        assert abs(env["eff_ambience_db"] - (-28.0)) < 1e-6
+        assert abs(env["eff_sfx_db"] - (-14.0)) < 1e-6
+        assert env["wm_text"] == "XÓM TRỌ MA"
+        assert full_decode_ok(env["final_mp4"])[0]
+
+        pack_txt = (job / f"{env['EPISODE_ID']}_youtube_upload_pack.txt").read_text(encoding="utf-8")
+        assert "Phòng Trọ 4 Mét (Bản Full) | ĐÊM LẠNH" in pack_txt
+        assert "Mô tả ngắn tập phòng trọ 4 mét." in pack_txt
+        assert "truyen ma, phong tro, dem lanh" in pack_txt
+
+        # Explicit Form override MUST beat file directive
+        thumb_h1 = sha256_file(job / f"{env['EPISODE_ID']}_thumbnail.png")
+        env["THUMB_HEADLINE"] = "TIÊU ĐỀ FORM ĐÈ"
+        with patch.object(image_gen, "SDXLLightningGenerator", ForbiddenSDXL):
+            exec_notebook_cell("NB02*.ipynb", "Bước 4: Tạo 3–5 Ảnh POV", env)
+        assert env["eff_headline"] == "TIÊU ĐỀ FORM ĐÈ"
+        assert sha256_file(job / f"{env['EPISODE_ID']}_thumbnail.png") != thumb_h1
+
+        # Turning off USE_SCRIPT_CONFIG ignores file tags completely
+        env["USE_SCRIPT_CONFIG"] = False
+        env["THUMB_HEADLINE"] = ""
+        env["HW"]["cuda"] = False
+        exec_notebook_cell("NB02*.ipynb", "Bước 4: Tạo 3–5 Ảnh POV", env)
+        assert env["eff_headline"] == "CA TRỰC 2 GIỜ SÁNG"
+    finally:
+        env["CKPT"].release_lock()
+
+
+def test_nb03_auto_directives_from_story_file_without_leaking_to_tts(tmp_path: Path):
+    from studio_core import tts_vieneu
+
+    ws = init_test_workspace(tmp_path)
+    CountingMockTTS.calls.clear()
+
+    env = {"ROOT": ws, "HW": {"cuda": False, "nvenc": False}}
+    exec_notebook_cell("NB03*.ipynb", "Cấu hình Truyện Audio", env)
+    try:
+        job = env["JOB_DIR"]
+        (job / "story.txt").write_text(
+            "[TITLE: Quán Phở 3 Giờ Sáng (Bản Full)]\n"
+            "[EPISODE: Tập 2 · Trạm Đêm]\n"
+            "[NARRATOR: Thanh Bình]\n"
+            "[SPEED: 0.91]\n"
+            "[TEMPLATE: A_still]\n"
+            "[MUSIC_DB: -28]\n"
+            "[CHANNEL: TRẠM TRUYỆN]\n"
+            "[DESCRIPTION: Mô tả riêng của tập audio.]\n"
+            "[TAGS: tag_audio_1, tag_audio_2]\n\n"
+            "Chương 1: Hơi nước giữa khuya\n"
+            "Đêm lạnh ngoài đầu hẻm chỉ còn một ánh đèn vàng.\n",
+            encoding="utf-8",
+        )
+        with patch.object(tts_vieneu, "VieNeuEngine", CountingMockTTS):
+            exec_notebook_cell("NB03*.ipynb", "Bước 1: Đọc, Làm Sạch", env)
+            exec_notebook_cell("NB03*.ipynb", "Bước 2: Đọc Truyện Theo Lô", env)
+            exec_notebook_cell("NB03*.ipynb", "Bước 3: Hậu Kỳ Chuẩn Nghe Đêm", env)
+
+        spoken_all = " ".join(c[1] for c in CountingMockTTS.calls)
+        assert all(c[0] == "Thanh Bình" for c in CountingMockTTS.calls)
+        assert "[TITLE:" not in spoken_all and "TRẠM TRUYỆN" not in spoken_all
+        assert env["eff_narrator"] == "Thanh Bình"
+        assert abs(env["eff_speed"] - 0.91) < 1e-6
+        assert env["eff_book_title"] == "Quán Phở 3 Giờ Sáng (Bản Full)"
+        assert env["eff_episode_label"] == "Tập 2 · Trạm Đêm"
+        assert env["eff_template"] == "A_still"
+        assert abs(env["eff_music_db"] - (-28.0)) < 1e-6
+        assert env["wm_text"] == "TRẠM TRUYỆN"
+        assert full_decode_ok(env["out_mp4"])[0]
+
+        pack_txt = (job / f"{env['BOOK_JOB_NAME']}_youtube_upload_pack.txt").read_text(encoding="utf-8")
+        assert "Quán Phở 3 Giờ Sáng (Bản Full) | Tập 2 · Trạm Đêm" in pack_txt
+        assert "Mô tả riêng của tập audio." in pack_txt
+        assert "tag_audio_1, tag_audio_2" in pack_txt
+    finally:
+        env["CKPT"].release_lock()
+
+
+def test_nb01_optional_directives_in_translated_srt(tmp_path: Path):
+    from studio_core import tts_vieneu
+
+    ws = init_test_workspace(tmp_path)
+    CountingMockTTS.calls.clear()
+
+    env = {"ROOT": ws, "HW": {"cuda": False, "nvenc": False}}
+    exec_notebook_cell("NB01*.ipynb", "Cấu hình Job Remake", env)
+    try:
+        job = env["JOB_DIR"]
+        src_video = make_test_mp4(job / "input.mp4", seconds=2.4, color=(40, 55, 80))
+        env["CKPT"].set_meta("source_video", str(src_video))
+        (job / "translated_vi.srt").write_text(
+            "[NARRATOR: Quang Sơn]\n"
+            "[ASPECT: 16:9]\n"
+            "[MUSIC_DB: -25]\n"
+            "[CHANNEL: PHIM TÓM TẮT]\n\n"
+            "1\n"
+            "00:00:00,000 --> 00:00:01,800\n"
+            "Câu thoại Việt hóa ngắn gọn.\n",
+            encoding="utf-8",
+        )
+        with patch.object(tts_vieneu, "VieNeuEngine", CountingMockTTS):
+            exec_notebook_cell("NB01*.ipynb", "Bước 2: Lồng Tiếng Việt", env)
+            exec_notebook_cell("NB01*.ipynb", "Bước 3: Thay Nhạc Nền Sạch", env)
+
+        assert len(CountingMockTTS.calls) == 1
+        assert CountingMockTTS.calls[0][0] == "Quang Sơn"
+        assert CountingMockTTS.calls[0][1] == "Câu thoại Việt hóa ngắn gọn."
+        assert env["eff_narrator"] == "Quang Sơn"
+        assert env["eff_aspect"] == "16:9"
+        assert abs(env["eff_music_db"] - (-25.0)) < 1e-6
+        assert env["wm_text"] == "PHIM TÓM TẮT"
+        assert env["out_mp4"].name.endswith("_16x9.mp4")
+        assert full_decode_ok(env["out_mp4"])[0]
+    finally:
+        env["CKPT"].release_lock()

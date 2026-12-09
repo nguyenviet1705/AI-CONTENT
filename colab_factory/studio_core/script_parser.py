@@ -17,6 +17,245 @@ PAUSE_RE = re.compile(r"^\[(?:NGHỈ|NGHI|PAUSE)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)
 MUTE_RE = re.compile(r"^\[(?:NHẠC\s*TẮT|NHAC\s*TAT|MUSIC\s*MUTE)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)\s*s?\]$", re.IGNORECASE)
 SFX_RE = re.compile(r"^\[SFX\s*:\s*([A-Za-z0-9_.\-\s]+?)(?:\s*\|\s*(.+?))?\]$", re.IGNORECASE)
 VOICE_RE = re.compile(r"^\[VOICE\s*:\s*([A-Za-z0-9_\-\s]+)\]$", re.IGNORECASE)
+DIRECTIVE_RE = re.compile(
+    r"^\[("
+    r"THUMB|THUMB_HEADLINE|BADGE|THUMB_BADGE|"
+    r"TITLE|BOOK_TITLE|EPISODE|EPISODE_LABEL|TOPIC|TOPIC_HINT|"
+    r"DESCRIPTION|TAGS|"
+    r"CHANNEL|CHANNEL_WATERMARK|WATERMARK_FONT|WATERMARK_POSITION|"
+    r"NARRATOR|NARRATOR_VOICE|RADIO|RADIO_VOICE|ALT|ALT_VOICE|"
+    r"DIALOGUE|DIALOGUE_VOICE|DUAL_VOICE|DUAL_VOICE_DIALOGUE|"
+    r"PITCH|VOICE_PITCH|VOICE_PITCH_SEMITONES|SPEED|VOICE_SPEED|"
+    r"AUDIO_STYLE|HORROR_AUDIO_STYLE|MUSIC|MUSIC_FILE|AMBIENCE|AMBIENCE_FILE|"
+    r"MUSIC_DB|AMBIENCE_DB|SFX_DB|"
+    r"OVERLAY|OVERLAY_MODE|CCTV|CCTV_LABEL|"
+    r"IMAGE_MODE|IMAGE_SOURCE_MODE|SEED|IMAGE_SEED|"
+    r"TEMPLATE|VIDEO_TEMPLATE|AI_COVER|GENERATE_AI_COVER|COVER_PROMPT|COVER_PROMPT_EN|"
+    r"ASPECT|ASPECT_RATIO|HARDSUB|HARDSUB_CLEAN_MODE|BLUR_RATIO|BLUR_HEIGHT_RATIO|"
+    r"MIRROR|MIRROR_HORIZONTAL|BURN_SUB|BURN_SUBTITLES"
+    r")\s*:\s*(.*?)\]$",
+    re.IGNORECASE,
+)
+
+_DIRECTIVE_KEY_MAP = {
+    "thumb": "thumb_headline",
+    "thumb_headline": "thumb_headline",
+    "badge": "thumb_badge",
+    "thumb_badge": "thumb_badge",
+    "title": "book_title",
+    "book_title": "book_title",
+    "episode": "episode_label",
+    "episode_label": "episode_label",
+    "topic": "topic_hint",
+    "topic_hint": "topic_hint",
+    "description": "description",
+    "tags": "tags",
+    "channel": "channel_watermark",
+    "channel_watermark": "channel_watermark",
+    "watermark_font": "watermark_font",
+    "watermark_position": "watermark_position",
+    "narrator": "narrator_voice",
+    "narrator_voice": "narrator_voice",
+    "radio": "radio_voice",
+    "radio_voice": "radio_voice",
+    "alt": "alt_voice",
+    "alt_voice": "alt_voice",
+    "dialogue": "dialogue_voice",
+    "dialogue_voice": "dialogue_voice",
+    "dual_voice": "dual_voice_dialogue",
+    "dual_voice_dialogue": "dual_voice_dialogue",
+    "pitch": "voice_pitch_semitones",
+    "voice_pitch": "voice_pitch_semitones",
+    "voice_pitch_semitones": "voice_pitch_semitones",
+    "speed": "voice_speed",
+    "voice_speed": "voice_speed",
+    "audio_style": "horror_audio_style",
+    "horror_audio_style": "horror_audio_style",
+    "music": "music_file",
+    "music_file": "music_file",
+    "ambience": "ambience_file",
+    "ambience_file": "ambience_file",
+    "music_db": "music_db",
+    "ambience_db": "ambience_db",
+    "sfx_db": "sfx_db",
+    "overlay": "overlay_mode",
+    "overlay_mode": "overlay_mode",
+    "cctv": "cctv_label",
+    "cctv_label": "cctv_label",
+    "image_mode": "image_source_mode",
+    "image_source_mode": "image_source_mode",
+    "seed": "image_seed",
+    "image_seed": "image_seed",
+    "template": "video_template",
+    "video_template": "video_template",
+    "ai_cover": "generate_ai_cover",
+    "generate_ai_cover": "generate_ai_cover",
+    "cover_prompt": "cover_prompt_en",
+    "cover_prompt_en": "cover_prompt_en",
+    "aspect": "aspect_ratio",
+    "aspect_ratio": "aspect_ratio",
+    "hardsub": "hardsub_clean_mode",
+    "hardsub_clean_mode": "hardsub_clean_mode",
+    "blur_ratio": "blur_height_ratio",
+    "blur_height_ratio": "blur_height_ratio",
+    "mirror": "mirror_horizontal",
+    "mirror_horizontal": "mirror_horizontal",
+    "burn_sub": "burn_subtitles",
+    "burn_subtitles": "burn_subtitles",
+}
+
+
+def extract_script_directives(script_text: str) -> Dict[str, str]:
+    """Đọc toàn bộ các thẻ cấu hình đầu file ([THUMB:...], [NARRATOR:...], [MUSIC:...], [TITLE:...], ...)."""
+    out: Dict[str, str] = {}
+    for raw_line in script_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = DIRECTIVE_RE.match(line)
+        if m:
+            norm_k = _DIRECTIVE_KEY_MAP.get(m.group(1).strip().lower())
+            val = m.group(2).strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1].strip()
+            if norm_k:
+                out[norm_k] = val
+    return out
+
+
+def _parse_bool_directive(val: str, default: bool) -> bool:
+    s = str(val or "").strip().lower()
+    if s in {"1", "true", "yes", "on", "bat", "bật", "co", "có"}:
+        return True
+    if s in {"0", "false", "no", "off", "tat", "tắt", "khong", "không", "none"}:
+        return False
+    return default
+
+
+def _parse_float_directive(
+    val: str,
+    default: float,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+) -> float:
+    try:
+        v = float(str(val).strip().replace(",", "."))
+    except Exception:
+        return default
+    if min_val is not None:
+        v = max(min_val, v)
+    if max_val is not None:
+        v = min(max_val, v)
+    return v
+
+
+def _parse_int_directive(val: str, default: int) -> int:
+    try:
+        return int(float(str(val).strip()))
+    except Exception:
+        return default
+
+
+def resolve_script_option(
+    key: str,
+    form_value: Any,
+    directives: Optional[Dict[str, str]],
+    *,
+    form_default: Any,
+    fallback: Any = None,
+    use_script_config: bool = True,
+    kind: str = "str",
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    allowed: Optional[set[str]] = None,
+    extract_paren_code: bool = False,
+) -> Any:
+    """Ưu tiên: (1) Giá trị bạn sửa khác mặc định trên Form -> (2) Thẻ [KEY: ...] trong file kịch bản -> (3) Mặc định."""
+    if fallback is None:
+        fallback = form_default
+
+    def _is_unchanged(cur: Any, dft: Any) -> bool:
+        if kind == "str":
+            c = str(cur or "").strip()
+            d = str(dft or "").strip()
+            return (c == d) or (c.lower() in {"", "auto"})
+        if kind == "float":
+            try:
+                return abs(float(cur) - float(dft)) < 1e-6
+            except Exception:
+                return True
+        if kind == "int":
+            try:
+                return int(cur) == int(dft)
+            except Exception:
+                return True
+        if kind == "bool":
+            return bool(cur) == bool(dft)
+        return cur == dft
+
+    # 1. Nếu người dùng (hoặc test) chủ động sửa giá trị khác mặc định trên Form -> ưu tiên Form!
+    if not _is_unchanged(form_value, form_default):
+        if kind == "str":
+            return str(form_value).strip()
+        if kind == "float":
+            return float(form_value)
+        if kind == "int":
+            return int(form_value)
+        if kind == "bool":
+            return bool(form_value)
+        return form_value
+
+    # 2. Nếu ô trên Form vẫn giữ mặc định (hoặc trống / auto) -> tự lấy từ thẻ đầu file kịch bản!
+    if use_script_config and directives and key in directives:
+        raw = str(directives[key]).strip()
+        if kind == "str":
+            if raw.lower() == "auto":
+                return fallback
+            cleaned = raw
+            if extract_paren_code or allowed is not None:
+                m = re.search(r"\(([^()]+)\)\s*$", raw)
+                if m:
+                    cleaned = m.group(1).strip()
+            if allowed is not None:
+                allowed_map = {a.lower(): a for a in allowed}
+                if cleaned.lower() in allowed_map:
+                    return allowed_map[cleaned.lower()]
+                if raw.lower() in allowed_map:
+                    return allowed_map[raw.lower()]
+                return fallback
+            return cleaned
+        if kind == "float":
+            return _parse_float_directive(raw, float(fallback), min_val=min_val, max_val=max_val)
+        if kind == "int":
+            return _parse_int_directive(raw, int(fallback))
+        if kind == "bool":
+            return _parse_bool_directive(raw, bool(fallback))
+
+    # 3. Không có thẻ trong file -> dùng fallback
+    return fallback
+
+
+def resolve_watermark_option(
+    form_watermark: str,
+    brand_default_name: str,
+    explicit_none_on_form: bool,
+    directives: Optional[Dict[str, str]],
+    *,
+    use_script_config: bool = True,
+) -> str:
+    """Giải quyết tên kênh watermark: Form (kể cả 'none') > [CHANNEL: ...] trong kịch bản > brand mặc định."""
+    if explicit_none_on_form:
+        return ""
+    cur = str(form_watermark or "").strip()
+    if cur and cur != brand_default_name:
+        return "" if cur.lower() == "none" else cur
+    if use_script_config and directives and "channel_watermark" in directives:
+        raw = str(directives["channel_watermark"]).strip()
+        if raw.lower() == "none":
+            return ""
+        if raw and raw.lower() != "auto":
+            return raw
+    return cur or brand_default_name
 
 
 @dataclass
@@ -46,6 +285,8 @@ def parse_horror_script(script_text: str) -> Tuple[List[ScriptEvent], List[Dict[
     for raw_line in script_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith("```") or line.startswith("---"):
+            continue
+        if DIRECTIVE_RE.match(line):
             continue
 
         m = SCENE_RE.match(line)
@@ -167,6 +408,8 @@ def clean_book_text(raw_text: str) -> str:
         s = line.strip()
         if not s:
             lines.append("")
+            continue
+        if DIRECTIVE_RE.match(s):
             continue
         if any(pat.search(s) for pat in JUNK_LINE_PATTERNS):
             continue
@@ -315,7 +558,8 @@ def parse_srt(srt_text: str) -> List[Dict[str, Any]]:
             continue
         start = _to_sec(*ts_match.groups()[:4])
         end = _to_sec(*ts_match.groups()[4:])
-        text = " ".join(lines[ts_idx + 1 :]).strip()
+        text_lines = [ln for ln in lines[ts_idx + 1 :] if not DIRECTIVE_RE.match(ln)]
+        text = " ".join(text_lines).strip()
         if text:
             segments.append({"id": len(segments) + 1, "start": start, "end": end, "text": text})
     return segments

@@ -163,6 +163,21 @@ Từ kịch bản ĐÃ ĐƯỢC DUYỆT bên dưới, hãy:
 1. Chuyển mượt toàn bộ câu cứng/dài thành văn nói tự nhiên (dưới 22 chữ/câu), bỏ sạch từ cấm AI.
 2. Chia kịch bản thành 4 đến 5 cảnh POV nhất quán (tuyệt đối không vẽ cận mặt nhân vật lặp lại).
 3. Gắn ĐÚNG cú pháp thẻ đạo diễn trên DÒNG RIÊNG để hệ thống Google Colab đọc tự động:
+   - Trên cùng file (để Colab tự cấu hình TOÀN BỘ tập mà không cần gõ tay):
+     [TITLE: Tiêu đề YouTube đầy đủ của tập truyện]
+     [THUMB: 3-5 CHỮ NGẮN IN HOA CHO THUMBNAIL]
+     [BADGE: NHÃN ĐỎ NGẮN GÓC TRÁI]
+     [NARRATOR: Quang Sơn]
+     [RADIO_VOICE: Hải Đăng]
+     [ALT_VOICE: Ngọc Huyền]
+     [PITCH: -0.5]
+     [SPEED: 0.94]
+     [AUDIO_STYLE: heavy]
+     [MUSIC: starter_heavy_horror_drone.wav]   (chọn 1 trong: starter_heavy_horror_drone.wav | starter_horror_tension_pulse.wav | starter_horror_ghost_piano.wav | starter_dark_drone.wav)
+     [AMBIENCE: mua_dem.wav]                   (chọn 1 trong: mua_dem.wav | den_re.wav | gio_dem.wav | phong_kin_am.wav | none)
+     [OVERLAY: film_grain]                     (chọn 1 trong: film_grain | cctv | none; nếu cctv thêm [CCTV: CAM-04  TEN-DIA-DIEM])
+     [DESCRIPTION: 2-3 câu mô tả ngắn chuẩn đăng YouTube trên 1 dòng]
+     [TAGS: truyen kinh di, truyen ma dem khuya, dem lanh, quy tac quai dam]
    - Đầu mỗi cảnh: [SCENE: 01 | mô tả cảnh POV bằng tiếng Anh, phong cách tối điện ảnh VN, no close-up faces, 16:9]
    - Khoảng lặng hồi hộp: [NGHỈ 1.2s] hoặc [NGHỈ 2.0s]
    - Tắt nhạc đột ngột trước cú ngoặt (dùng 2-3 lần đắt giá nhất): [NHẠC TẮT 1.5s]
