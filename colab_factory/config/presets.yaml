@@ -1,0 +1,67 @@
+# Cấu hình dùng chung cho 3 nhà máy Google Colab (AI Content Studio)
+# Tối ưu riêng cho Google Colab Free (GPU T4 16GB VRAM / 12.7GB System RAM)
+
+drive_root: "/content/drive/MyDrive/AI_CONTENT_STUDIO"
+kaggle_root: "/kaggle/working/AI_CONTENT_STUDIO"
+
+# 25 giọng dựng sẵn của VieNeu-TTS v3 Turbo (48 kHz)
+voices:
+  horror:
+    narrator: "Quang Sơn"         # Nam trầm, hợp kể truyện đêm (hoặc thay bằng tên file giọng clone trong assets/voice_samples/)
+    radio: "Hải Đăng"             # Giọng phụ / băng ghi âm / điện thoại (tự áp filter radio)
+    alt: "Ngọc Huyền"             # Nhân vật nữ / đối thoại phụ
+    pitch_semitones: -0.5         # Trầm nhẹ tự nhiên cho không khí kinh dị (0.0 để giữ nguyên)
+    speed: 0.94                   # Chậm hơn nhẹ 6% để nghe đêm rõ từng chữ
+  remake:
+    narrator: "Hải Đăng"          # Giọng kể mạch lạc, năng lượng vừa phải
+    alt: "Trúc Ly"
+    pitch_semitones: 0.0
+    speed: 1.04                   # Nhanh gọn hợp nhịp video remake
+  audiobook:
+    narrator: "Thiền Tâm Đức"     # Êm ấm cho nghe truyện dài (hoặc Thanh Bình / Đoan Trang / Thục Đoan)
+    dialogue_female: "Thục Đoan"
+    dialogue_male: "Minh Triết"
+    pitch_semitones: 0.0
+    speed: 0.96
+
+audio_profiles:
+  horror:
+    voice_lufs: -14.0
+    voice_true_peak: -2.0
+    hpf_hz: 80
+    music_db: -24.0
+    ambience_db: -30.0
+    sfx_db: -16.0
+    sample_rate: 48000
+  remake_mode_a:
+    voice_lufs: -14.0
+    voice_true_peak: -1.5
+    hpf_hz: 85
+    music_db: -23.0
+    ducking_ratio: 6
+    sample_rate: 48000
+  audiobook:
+    voice_lufs: -16.0
+    voice_true_peak: -2.0
+    hpf_hz: 75
+    music_db: -26.0
+    chapter_pause_sec: 2.0
+    paragraph_pause_sec: 0.75
+    sample_rate: 48000
+
+visual_profiles:
+  horror_pov_style: >-
+    first-person POV, moody Vietnamese night atmosphere, dim tungsten and flickering fluorescent light,
+    wet concrete texture, realistic dark cinematic photography, deep shadows, atmospheric fog,
+    35mm film grain, no close-up faces, no text, no watermark
+  horror_negative: >-
+    bright daylight, cheerful, cartoon, anime, close-up portrait face, deformed hands,
+    watermark, text, logo, blurry, lowres
+  audiobook_style: >-
+    serene atmospheric digital painting, soft moonlight and warm lantern glow, peaceful storytelling scene,
+    cinematic composition, highly detailed, no text, no watermark
+  sdxl_width: 1024
+  sdxl_height: 576
+  output_fps: 24
+  font_bold: "assets/fonts/BeVietnamPro-Bold.ttf"
+  font_regular: "assets/fonts/BeVietnamPro-Regular.ttf"

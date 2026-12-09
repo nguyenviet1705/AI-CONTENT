@@ -1,0 +1,254 @@
+"""Cầu nối 0đ cho quy trình dùng ChatGPT Web (Xuất Prompt chuẩn -> Bạn dán GPT -> Lưu lại Drive -> Colab chạy tiếp)."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .script_parser import fmt_srt_time, parse_srt
+
+
+def read_playbook_sections(workspace_root: str | Path) -> str:
+    """Đọc nội dung 02_playbook.md (nếu có) để tự động bơm Ban List & Few-Shot vào Prompt."""
+    candidates = [
+        Path(workspace_root) / "studio/02_playbook.md",
+        Path(workspace_root).parent / "studio/02_playbook.md",
+    ]
+    for p in candidates:
+        if p.exists():
+            return p.read_text(encoding="utf-8")
+    return ""
+
+
+def mine_youtube_outlier(url: str, max_comments: int = 50) -> Dict[str, Any]:
+    """Dùng yt-dlp kéo metadata công khai & Top bình luận thật của 1 video YouTube (không tải video)."""
+    import yt_dlp  # type: ignore
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "getcomments": True,
+        "extractor_args": {
+            "youtube": {
+                "max_comments": [str(max_comments), "all", "0", "0"],
+                "comment_sort": ["top"],
+            }
+        },
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    comments_raw = info.get("comments") or []
+    top_comments = []
+    for c in comments_raw[:max_comments]:
+        txt = re.sub(r"\s+", " ", str(c.get("text") or "")).strip()
+        if txt:
+            top_comments.append({
+                "likes": c.get("like_count", 0) or 0,
+                "text": txt[:400],
+            })
+
+    views = info.get("view_count") or 0
+    subs = info.get("channel_follower_count") or 0
+    ratio = round(views / subs, 2) if (views and subs) else None
+
+    return {
+        "url": url,
+        "title": info.get("title", ""),
+        "channel": info.get("channel", ""),
+        "duration_min": round((info.get("duration") or 0) / 60.0, 1),
+        "views": views,
+        "channel_subs": subs,
+        "views_per_sub": ratio,
+        "upload_date": info.get("upload_date", ""),
+        "description_head": (info.get("description") or "")[:600],
+        "comments": top_comments,
+    }
+
+
+def export_horror_prompt_pack(
+    workspace_root: str | Path,
+    episode_dir: str | Path,
+    topic_hint: str = "Ca trực đêm / Quy tắc quái đàm bối cảnh đời thường Việt Nam",
+    outlier_data: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Path]:
+    """Tạo trọn bộ 6 file Prompt sẵn sàng copy-paste sang ChatGPT theo chuẩn Knowledge Base v2.1."""
+    out_dir = Path(episode_dir) / "prompts_for_gpt"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    playbook = read_playbook_sections(workspace_root)
+
+    prompts: Dict[str, str] = {}
+
+    if outlier_data:
+        cmts = "\n".join(
+            f"- ({c['likes']} likes) {c['text']}" for c in outlier_data.get("comments", [])[:40]
+        )
+        prompts["01_prompt_outlier.txt"] = f"""Vai trò: nhà nghiên cứu khán giả YouTube ngách truyện kể kinh dị tiếng Việt.
+Chỉ dựa trên dữ liệu thực tế dưới đây, tuyệt đối không bịa thêm:
+
+Tiêu đề: {outlier_data.get('title')}
+Kênh: {outlier_data.get('channel')} | Sub: {outlier_data.get('channel_subs')} | Views: {outlier_data.get('views')} | Views/Sub: {outlier_data.get('views_per_sub')} | Thời lượng: {outlier_data.get('duration_min')} phút
+Mô tả ngắn: {outlier_data.get('description_head')}
+
+Top bình luận thật:
+{cmts}
+
+Hãy phân tích ngắn gọn:
+1. Lời hứa khiến người lạ bấm vào trong 2 giây là gì?
+2. Khán giả khen cụ thể điểm nào (cảm xúc, tình tiết, giọng, âm thanh)?
+3. Khán giả chê / khó chịu điểm nào? -> Chuyển thành "cơ hội làm tốt hơn" cho kênh của tôi.
+4. Rút ra tối đa 2 quy tắc áp dụng cụ thể.
+"""
+
+    prompts["02_prompt_packaging.txt"] = f"""Vai trò: chuyên gia đóng gói nội dung YouTube cho kênh kể chuyện kinh dị hư cấu không lộ mặt (khán giả Việt Nam nghe buổi tối, dài 10-15 phút).
+Bối cảnh muốn khai thác: {topic_hint}
+
+Yêu cầu: Tạo 10 ý tưởng Packaging HOÀN TOÀN NGUYÊN BẢN (không chép nhân vật/tình tiết từ tác phẩm khác).
+Với mỗi ý tưởng trả về đúng 4 dòng:
+- Tiêu đề (tối đa 75 ký tự, đời thường VN, gây tò mò trong 2 giây, không mùi tiểu thuyết dịch)
+- Thumbnail (chỉ mô tả 1 khung cảnh POV/đồ vật + tối đa 3-4 chữ ngắn)
+- Hook 15 giây đầu (1-2 câu văn nói khẳng định ngay lời hứa tiêu đề)
+- Lõi xung đột & cái giá nhân vật phải trả (1 câu)
+"""
+
+    prompts["03_prompt_beatsheet.txt"] = """Vai trò: biên kịch truyện audio kinh dị kịch tính.
+Dựa trên Packaging tôi chọn bên dưới, hãy lập Beat Sheet cho tập dài 10-12 phút (~1.900 từ), kể ngôi thứ nhất (POV):
+
+1. 0:00–0:30 (Hook ~90 từ): Vào thẳng bất thường/vật chứng/cảnh báo khớp 100% tiêu đề. Cấm chào hỏi.
+2. 0:30–2:30 (Neo đời thực + Dấu hiệu #1 ~330 từ): 2-3 chi tiết giác quan đời thường VN + dấu hiệu lệch chuẩn #1.
+3. 2:30–6:00 (Leo thang + Quy luật ~600 từ): 2 thử nghiệm giải thích hợp lý bị phá vỡ -> quy luật lộ diện (mỗi quy tắc nêu ra BẮT BUỘC phải có chức năng/hậu quả).
+4. 6:00–9:30 (Trả giá + Cú ngoặt ~600 từ): Nhân vật chủ động lựa chọn đánh đổi -> cú ngoặt hợp lý dựa trên manh mối đã gieo ở phần 2-3 (chỉ rõ vị trí gieo manh mối).
+5. 9:30–11:30 (Kết + Dư âm ~300 từ): Giải quyết trọn vẹn xung đột chính, chừa 1 chi tiết ám ảnh, không thuyết giáo.
+
+Kiểm tra lỗ hổng timeline & logic trước khi trả lời.
+[DÁN 1 PACKAGING BẠN ĐÃ CHỌN TỪ BƯỚC 2 VÀO ĐÂY]
+"""
+
+    prompts["04_prompt_draft_fewshot.txt"] = f"""Vai trò: người kể chuyện tiếng Việt tự nhiên, chuyên viết kịch bản nghe bằng tai (audio storytelling).
+Hãy viết ĐÚNG phân đoạn tôi chỉ định (450–600 từ/lần; chia làm 3-4 lượt để giữ chi tiết đậm đặc, KHÔNG tóm tắt nửa sau).
+
+Yêu cầu bắt buộc:
+- Văn nói đời thường Việt Nam, câu ngắn (đa dạng nhịp câu, ưu tiên dưới 22 từ/câu), dễ đọc to.
+- Tả chi tiết giác quan cụ thể (âm thanh, ánh sáng, mùi, giờ giấc), không tả cảm xúc trừu tượng.
+- Tuyệt đối tuân thủ Playbook (Ban List & Văn mẫu nhịp kể) dưới đây:
+
+--- PLAYBOOK ---
+{playbook[:4500]}
+--- HẾT PLAYBOOK ---
+
+Hãy viết: [GHI PHẦN MUỐN VIẾT, VD: Phần 1 & Phần 2 (khoảng 450 từ)]
+[DÁN BEAT SHEET TỪ BƯỚC 3 + TÓM TẮT ĐOẠN TRƯỚC NẾU ĐANG VIẾT PHẦN 3-5]
+"""
+
+    prompts["05_prompt_story_critic_v21.txt"] = """Vai trò: biên tập viên truyện audio độc lập, khó tính, không tâng bốc (Story Critic & Logic Validator v2.1).
+Đọc Tiêu đề, Beat Sheet và toàn bộ bản nháp kịch bản bên dưới. Không chấm retention giả thành dữ liệu thật.
+
+Hãy thực hiện đúng 6 mục:
+1. Trải nghiệm người nghe lần đầu: điểm hút, khoảng trũng, câu hỏi bị bỏ ngỏ.
+2. Lập bảng Timeline (mốc giờ - sự kiện), vị trí đồ vật, nhân vật biết gì ở từng thời điểm.
+3. Lập bảng Quy tắc - Điều kiện - Hậu quả - Vai trò ở cao trào (đánh dấu quy tắc thừa).
+4. Lập bảng Bí ẩn/Lời hứa - Manh mối đã gieo - Payoff. Đánh dấu twist thiếu căn cứ.
+5. Liệt kê lỗi theo mức Critical / Major / Minor kèm vị trí và cách sửa cụ thể (không biến tình huống điện/ngập nguy hiểm thành hướng dẫn thực tế).
+6. Kết luận PASS hay REVISE (chỉ PASS khi còn 0 lỗi Critical/Major). Nếu REVISE, viết lại các đoạn cần sửa và rà lại toàn văn.
+
+[DÁN TIÊU ĐỀ + BEAT SHEET + TOÀN BỘ BẢN NHÁP KỊCH BẢN VÀO ĐÂY]
+"""
+
+    prompts["06_prompt_audio_pass_colab_tags.txt"] = """Vai trò: đạo diễn âm thanh cho hệ thống dựng phim tự động Colab.
+Từ kịch bản ĐÃ ĐƯỢC DUYỆT bên dưới, hãy:
+1. Chuyển mượt toàn bộ câu cứng/dài thành văn nói tự nhiên (dưới 22 chữ/câu), bỏ sạch từ cấm AI.
+2. Chia kịch bản thành 4 đến 5 cảnh POV nhất quán (tuyệt đối không vẽ cận mặt nhân vật lặp lại).
+3. Gắn ĐÚNG cú pháp thẻ đạo diễn trên DÒNG RIÊNG để hệ thống Google Colab đọc tự động:
+   - Đầu mỗi cảnh: [SCENE: 01 | mô tả cảnh POV bằng tiếng Anh, phong cách tối điện ảnh VN, no close-up faces, 16:9]
+   - Khoảng lặng hồi hộp: [NGHỈ 1.2s] hoặc [NGHỈ 2.0s]
+   - Tắt nhạc đột ngột trước cú ngoặt (dùng 2-3 lần đắt giá nhất): [NHẠC TẮT 1.5s]
+   - Tiếng động (CHỈ dùng các tên sau: go_cua, buoc_chan, nhip_tim, boom_impact, static_glitch, cua_keo_ket): [SFX: go_cua]
+   - Nếu có đoạn băng ghi âm/điện thoại: [VOICE: radio] ... rồi trả về [VOICE: narrator]
+
+Chỉ trả về bản kịch bản sạch hoàn chỉnh trong 1 khối markdown để tôi lưu thẳng thành file `final_script.md`.
+[DÁN KỊCH BẢN ĐÃ QUA STORY CRITIC VÀO ĐÂY]
+"""
+
+    saved: Dict[str, Path] = {}
+    for fname, content in prompts.items():
+        p = out_dir / fname
+        p.write_text(content, encoding="utf-8")
+        saved[fname] = p
+    print(f"[GPT BRIDGE] Đã xuất {len(saved)} file prompt sẵn sàng gửi ChatGPT tại: {out_dir}")
+    return saved
+
+
+def export_remake_translation_prompts(
+    segments_zh: List[Dict[str, Any]],
+    out_dir: str | Path,
+    mode: str = "A",
+    chunk_size: int = 45,
+) -> List[Path]:
+    """Xuất các file prompt dịch Trung -> Việt (Chế độ A Remake sâu) gửi ChatGPT Web."""
+    pdir = Path(out_dir) / "prompts_for_gpt"
+    pdir.mkdir(parents=True, exist_ok=True)
+    paths: List[Path] = []
+
+    mode_instruction = (
+        "CHẾ ĐỘ A (Transformative Remake / Biên tập lại tự nhiên): Diễn đạt lại mạch lạc, cuốn hút như lời kể/review tiếng Việt nguyên bản, "
+        "thay đổi cách hành văn khỏi bản dịch sát từng chữ, thêm nhịp dẫn chuyện tự nhiên nhưng vẫn khớp hoàn toàn nội dung hình ảnh."
+        if mode.upper() == "A"
+        else "Dịch sát nghĩa, tự nhiên, đúng xưng hô."
+    )
+
+    total_chunks = (len(segments_zh) + chunk_size - 1) // chunk_size
+    for ci in range(total_chunks):
+        sub = segments_zh[ci * chunk_size : (ci + 1) * chunk_size]
+        srt_lines = []
+        for seg in sub:
+            dur = max(0.5, float(seg["end"]) - float(seg["start"]))
+            max_words = max(4, int(round(dur * 3.4)))  # ~3.4 âm tiết/giây tiếng Việt tự nhiên
+            srt_lines.append(
+                f"{seg['id']}\n"
+                f"{fmt_srt_time(seg['start'])} --> {fmt_srt_time(seg['end'])}   (tối đa ~{max_words} từ)\n"
+                f"{seg['text']}\n"
+            )
+
+        prompt = f"""Vai trò: biên kịch Việt hóa video chuyên nghiệp (Trung -> Việt, Phần {ci + 1}/{total_chunks}).
+{mode_instruction}
+
+YÊU CẦU BẮT BUỘC:
+1. Giữ NGUYÊN số thứ tự và dòng timestamp `HH:MM:SS,mmm --> HH:MM:SS,mmm` (XÓA ghi chú `(tối đa ~X từ)` ở dòng timestamp khi trả lời).
+2. Độ dài mỗi câu tiếng Việt PHẢI vừa vặn với giới hạn từ ghi bên cạnh timestamp để khi lồng tiếng không bị nói quá nhanh hoặc chồng câu sau.
+3. Xưng hô nhất quán, văn nói đời thường tự nhiên, CẤM văn dịch Hán Việt cứng nhắc.
+4. Trả về DUY NHẤT nội dung định dạng SRT chuẩn trong 1 khối mã ```srt ... ``` để tôi lưu thành file `translated_vi.srt`.
+
+--- BẢN GỐC TIẾNG TRUNG ---
+{''.join(srt_lines)}
+"""
+        fp = pdir / f"PROMPT_DICH_PART_{ci + 1:02d}_of_{total_chunks:02d}.txt"
+        fp.write_text(prompt, encoding="utf-8")
+        paths.append(fp)
+
+    print(f"[GPT BRIDGE] Đã xuất {len(paths)} file prompt dịch gửi ChatGPT tại: {pdir}")
+    return paths
+
+
+def load_translated_segments(path_or_dir: str | Path) -> List[Dict[str, Any]]:
+    """Đọc kết quả dịch từ ChatGPT (.srt, .json hoặc ghép nhiều file translated_part_*.srt)."""
+    p = Path(path_or_dir)
+    if p.is_dir():
+        parts = sorted(list(p.glob("translated*.srt")) + list(p.glob("translated*.json")))
+        if not parts:
+            raise FileNotFoundError(f"Chưa tìm thấy file dịch (translated_vi.srt / translated_part_*.srt) trong {p}")
+        merged: List[Dict[str, Any]] = []
+        for fp in parts:
+            merged.extend(load_translated_segments(fp))
+        for i, seg in enumerate(merged, 1):
+            seg["id"] = i
+        return merged
+
+    raw = p.read_text(encoding="utf-8-sig")
+    if p.suffix.lower() == ".json":
+        cleaned = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", raw.strip(), flags=re.MULTILINE)
+        data = json.loads(cleaned)
+        return data if isinstance(data, list) else data.get("segments", [])
+    return parse_srt(raw)

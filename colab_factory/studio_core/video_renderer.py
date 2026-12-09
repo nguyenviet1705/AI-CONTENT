@@ -1,0 +1,391 @@
+"""Động cơ dựng video tự động bằng FFmpeg GPU NVENC cho cả 3 luồng (Horror / Remake A / Audiobook)."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .colab_env import find_font, get_video_encoder_args, probe_duration, run_ffmpeg
+from .script_parser import fmt_yt_time
+
+
+# ==============================================================================
+# 1. CHUYỂN SRT -> ASS ĐẸP (FONT BeVietnamPro CHO TIẾNG VIỆT KHÔNG LỖI DẤU)
+# ==============================================================================
+
+def _fmt_ass_time(seconds: float) -> str:
+    cs = max(0, int(round(seconds * 100)))
+    h = cs // 360000
+    cs %= 360000
+    m = cs // 6000
+    cs %= 6000
+    s = cs // 100
+    cs %= 100
+    return f"{h:d}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def build_ass_subtitles(
+    segments: List[Dict[str, Any]],
+    out_ass: Path,
+    play_res_x: int = 1080,
+    play_res_y: int = 1920,
+    font_name: str = "Be Vietnam Pro",
+    font_size: int = 58,
+    margin_v: int = 240,
+    box_bg: bool = True,
+) -> Path:
+    """Tạo file phụ đề .ass đẹp, hỗ trợ dấu tiếng Việt sắc nét cho cả 9:16 và 16:9."""
+    out_ass.parent.mkdir(parents=True, exist_ok=True)
+    border_style = 4 if box_bg else 1
+    back_color = "&H90000000" if box_bg else "&H80000000"
+    outline = 3.5 if not box_bg else 2.0
+
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {play_res_x}
+PlayResY: {play_res_y}
+WrapStyle: 1
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,{font_name},{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,{back_color},-1,0,0,0,100,100,0,0,{border_style},{outline},2,2,55,55,{margin_v},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    lines = [header]
+    for seg in segments:
+        txt = str(seg.get("text", "")).replace("\n", " ").replace("{", "(").replace("}", ")").strip()
+        if not txt:
+            continue
+        st = _fmt_ass_time(float(seg["start"]))
+        en = _fmt_ass_time(float(seg["end"]))
+        lines.append(f"Dialogue: 0,{st},{en},Default,,0,0,0,,{txt}")
+
+    out_ass.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_ass
+
+
+def _escape_ffmpeg_path(p: Path) -> str:
+    return str(p.resolve()).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
+# ==============================================================================
+# 2. LUỒNG 2: DỰNG VIDEO KINH DỊ POV (SLOW ZOOM + FILM GRAIN/CCTV + COMPILATION)
+# ==============================================================================
+
+def render_horror_video(
+    scene_timeline: List[Dict[str, Any]],
+    audio_wav: Path,
+    out_mp4: Path,
+    workspace_root: Path,
+    width: int = 1280,
+    height: int = 720,
+    fps: int = 24,
+    overlay_mode: str = "film_grain",  # 'none' | 'film_grain' | 'cctv'
+    cctv_label: str = "CAM-04  B2-PARKING",
+    prefer_nvenc: bool = True,
+) -> Path:
+    """Dựng video kinh dị 16:9 từ 3–5 ảnh POV có chuyển động chậm Ken Burns mượt + hiệu ứng không khí."""
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = out_mp4.parent / "_tmp_clips"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    enc_args = get_video_encoder_args(prefer_nvenc=prefer_nvenc, crf=20)
+    font_path = find_font(workspace_root, bold=True)
+
+    clip_paths: List[Path] = []
+    for idx, sc in enumerate(scene_timeline):
+        img_path = Path(sc["image_path"])
+        dur = max(1.0, float(sc["duration"]))
+        frames = max(fps, int(round(dur * fps)))
+        clip_out = tmp_dir / f"scene_{idx:02d}.mp4"
+
+        # Upscale trước khi zoompan giúp triệt tiêu hiện tượng giật pixel trên FFmpeg
+        zoom_step = 0.08 / max(1, frames)
+        if idx % 2 == 0:
+            zp = f"zoompan=z='min(zoom+{zoom_step:.7f},1.08)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={width}x{height}:fps={fps}"
+        else:
+            zp = f"zoompan=z='if(lte(on,1),1.08,max(1.00,zoom-{zoom_step:.7f}))':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={width}x{height}:fps={fps}"
+
+        vfilters = [
+            f"scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase,crop={width * 2}:{height * 2}",
+            zp,
+            "vignette=PI/4",
+            f"fade=t=in:st=0:d=0.9,fade=t=out:st={max(0.2, dur - 0.9):.3f}:d=0.9",
+        ]
+        if overlay_mode == "film_grain":
+            vfilters.append("noise=alls=7:allf=t+u,eq=contrast=1.04:brightness=-0.02")
+        elif overlay_mode == "cctv":
+            vfilters.append("noise=alls=11:allf=t+u,hue=s=0.35,eq=contrast=1.12")
+            if font_path:
+                fp = _escape_ffmpeg_path(font_path)
+                vfilters.append(
+                    f"drawtext=fontfile='{fp}':text='● REC  {cctv_label}':"
+                    f"fontcolor=white@0.85:fontsize=24:x=36:y=28:box=1:boxcolor=black@0.45:boxborderw=8"
+                )
+
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-loop", "1", "-i", str(img_path),
+            "-vf", ",".join(vfilters),
+            "-t", f"{dur:.3f}",
+            *enc_args,
+            "-an", str(clip_out),
+        ]
+        run_ffmpeg(cmd, f"HorrorScene_{idx:02d}")
+        clip_paths.append(clip_out)
+
+    # Nối tất cả clip mượt rồi ghép audio master 4-track
+    concat_file = tmp_dir / "clips.txt"
+    concat_file.write_text(
+        "\n".join(f"file '{str(p.resolve())}'" for p in clip_paths), encoding="utf-8"
+    )
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "concat", "-safe", "0", "-i", str(concat_file),
+        "-i", str(audio_wav),
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        "-shortest", "-movflags", "+faststart",
+        str(out_mp4),
+    ]
+    run_ffmpeg(cmd, "HorrorFinalMux")
+    print(f"[VIDEO] ✓ Đã xuất video Kinh Dị hoàn chỉnh: {out_mp4} ({probe_duration(out_mp4)/60:.1f} phút)")
+    return out_mp4
+
+
+def build_compilation_video(
+    episode_mp4s: List[Tuple[str, Path]],
+    out_mp4: Path,
+    chapters_txt: Path,
+) -> Path:
+    """Ghép 4–5 tập kinh dị thành 1 video Tổng hợp 45–60 phút + tự sinh mốc YouTube Chapters."""
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    concat_file = out_mp4.with_suffix(".concat.txt")
+    lines = []
+    chapter_lines = []
+    cursor = 0.0
+
+    for title, mp4 in episode_mp4s:
+        if not mp4.exists():
+            continue
+        dur = probe_duration(mp4)
+        chapter_lines.append(f"{fmt_yt_time(cursor)} {title}")
+        cursor += dur
+        lines.append(f"file '{str(mp4.resolve())}'")
+
+    if not lines:
+        raise ValueError("Không có file MP4 hợp lệ để ghép Compilation.")
+
+    concat_file.write_text("\n".join(lines), encoding="utf-8")
+    chapters_txt.write_text("\n".join(chapter_lines) + "\n", encoding="utf-8")
+
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "concat", "-safe", "0", "-i", str(concat_file),
+        "-c", "copy", "-movflags", "+faststart",
+        str(out_mp4),
+    ]
+    run_ffmpeg(cmd, "BuildCompilation")
+    print(f"[COMPILATION] ✓ Đã ghép {len(lines)} tập ({cursor/60:.1f} phút) + xuất {chapters_txt.name}")
+    return out_mp4
+
+
+# ==============================================================================
+# 3. LUỒNG 1: DỰNG VIDEO REMAKE TRUNG QUỐC — CHẾ ĐỘ A (TRANSFORMATIVE REMAKE)
+# ==============================================================================
+
+def render_remake_mode_a_video(
+    source_video: Path,
+    mixed_audio_wav: Path,
+    sub_segments: List[Dict[str, Any]],
+    out_mp4: Path,
+    workspace_root: Path,
+    aspect: str = "9:16",              # '9:16' (Shorts/TikTok/Reels) hoặc '16:9' (YouTube dài)
+    hardsub_clean_mode: str = "blur_bottom",  # 'blur_bottom' | 'crop_zoom' | 'none'
+    blur_height_ratio: float = 0.16,   # Che vùng 16% đáy chứa chữ Trung cứng
+    channel_watermark: str = "",
+    mirror_horizontal: bool = False,
+    burn_subtitles: bool = True,
+    prefer_nvenc: bool = True,
+) -> Path:
+    """Biến đổi sâu video nguồn (Chế độ A): xóa/che chữ Trung, chỉnh màu, đổi khung 9:16/16:9, lồng âm sạch & phụ đề Việt."""
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    enc_args = get_video_encoder_args(prefer_nvenc=prefer_nvenc, crf=20)
+    font_path = find_font(workspace_root, bold=True)
+    fonts_dir = font_path.parent if font_path else Path("/usr/share/fonts")
+
+    if aspect == "9:16":
+        tw, th = 1080, 1920
+        sub_size, margin_v = 56, 260
+    else:
+        tw, th = 1920, 1080
+        sub_size, margin_v = 52, 75
+
+    ass_path = out_mp4.with_suffix(".ass")
+    if burn_subtitles and sub_segments:
+        build_ass_subtitles(
+            sub_segments, ass_path,
+            play_res_x=tw, play_res_y=th,
+            font_size=sub_size, margin_v=margin_v, box_bg=True,
+        )
+
+    # Xây dựng FilterGraph Chế độ A
+    fc_parts: List[str] = []
+    prep_filters: List[str] = []
+
+    if hardsub_clean_mode == "crop_zoom":
+        # Cắt bỏ phần chữ Trung ở đáy & zoom nhẹ ~10%
+        keep_h = max(0.75, 1.0 - blur_height_ratio)
+        prep_filters.append(f"crop=iw:ih*{keep_h:.3f}:0:0")
+
+    if mirror_horizontal:
+        prep_filters.append("hflip")
+
+    # Chỉnh màu nhẹ tạo diện mạo remake đồng nhất thương hiệu + clone khung cuối nếu audio Việt nhỉnh hơn 1-2s
+    prep_filters.append("eq=contrast=1.05:saturation=1.08:brightness=0.01,tpad=stop_mode=clone:stop_duration=8")
+
+    if aspect == "9:16":
+        # Đưa video ngang/dọc về 9:16 với nền mờ thẩm mỹ ở viền nếu video gốc là ngang
+        fc_parts.append(
+            f"[0:v]{','.join(prep_filters)},split=2[bg_src][fg_src];"
+            f"[bg_src]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},boxblur=28:5,eq=brightness=-0.12[bg];"
+            f"[fg_src]scale={tw}:{th}:force_original_aspect_ratio=decrease[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2[framed]"
+        )
+    else:
+        fc_parts.append(
+            f"[0:v]{','.join(prep_filters)},scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}[framed]"
+        )
+
+    cur_label = "[framed]"
+    if hardsub_clean_mode == "blur_bottom":
+        bh = int(th * blur_height_ratio)
+        by = th - bh
+        fc_parts.append(
+            f"{cur_label}split=2[base][strip];"
+            f"[strip]crop={tw}:{bh}:0:{by},boxblur=22:4,eq=brightness=-0.10[blurred];"
+            f"[base][blurred]overlay=0:{by}[cleaned]"
+        )
+        cur_label = "[cleaned]"
+
+    post_filters: List[str] = []
+    if channel_watermark and font_path:
+        fp = _escape_ffmpeg_path(font_path)
+        wm = channel_watermark.replace(":", " ").replace("'", "")
+        post_filters.append(
+            f"drawtext=fontfile='{fp}':text='{wm}':fontcolor=white@0.55:fontsize=30:x=w-tw-36:y=36"
+        )
+    if burn_subtitles and ass_path.exists():
+        ass_esc = _escape_ffmpeg_path(ass_path)
+        fdir_esc = _escape_ffmpeg_path(fonts_dir)
+        post_filters.append(f"subtitles='{ass_esc}':fontsdir='{fdir_esc}'")
+
+    if post_filters:
+        fc_parts.append(f"{cur_label}{','.join(post_filters)}[vout]")
+        vmap = "[vout]"
+    else:
+        vmap = cur_label
+
+    audio_dur = probe_duration(mixed_audio_wav)
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(source_video),
+        "-i", str(mixed_audio_wav),
+        "-filter_complex", ";".join(fc_parts),
+        "-map", vmap, "-map", "1:a",
+        "-t", f"{audio_dur:.3f}",
+        *enc_args,
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        str(out_mp4),
+    ]
+    run_ffmpeg(cmd, "RemakeModeARender")
+    print(f"[VIDEO] ✓ Đã xuất video Remake Chế độ A ({aspect}) -> {out_mp4}")
+    return out_mp4
+
+
+# ==============================================================================
+# 4. LUỒNG 3: DỰNG VIDEO AUDIO TRUYỆN DÀI SIÊU NHANH (1–3 TIẾNG)
+# ==============================================================================
+
+def render_audiobook_video(
+    cover_image: Path,
+    audio_wav: Path,
+    out_mp4: Path,
+    workspace_root: Path,
+    book_title: str,
+    subtitle_line: str = "Truyện Audio Nghe Đêm",
+    template: str = "A_wave",  # 'A_wave' (ảnh + sóng âm cực đẹp & nhanh) | 'A_still' (nhanh nhất cho video >2h)
+    width: int = 1280,
+    height: int = 720,
+    fps: int = 24,
+    prefer_nvenc: bool = True,
+) -> Path:
+    """Dựng video Audiobook 16:9 tốc độ cao trên Colab T4 NVENC."""
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    dur = probe_duration(audio_wav)
+    enc_args = get_video_encoder_args(prefer_nvenc=prefer_nvenc, crf=22)
+    font_bold = find_font(workspace_root, bold=True)
+    font_reg = find_font(workspace_root, bold=False) or font_bold
+
+    safe_title = book_title.replace(":", " -").replace("'", "")[:60]
+    safe_sub = subtitle_line.replace(":", " -").replace("'", "")[:70]
+
+    draw_texts = []
+    if font_bold:
+        fb = _escape_ffmpeg_path(font_bold)
+        fr = _escape_ffmpeg_path(font_reg)
+        draw_texts.append(
+            f"drawtext=fontfile='{fb}':text='{safe_title}':fontcolor=white:fontsize=46:"
+            f"x=(w-tw)/2:y=h-215:shadowcolor=black@0.85:shadowx=3:shadowy=3"
+        )
+        draw_texts.append(
+            f"drawtext=fontfile='{fr}':text='{safe_sub}':fontcolor=0xFFD766:fontsize=28:"
+            f"x=(w-tw)/2:y=h-152:shadowcolor=black@0.8:shadowx=2:shadowy=2"
+        )
+
+    bg_chain = (
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
+        f"vignette=PI/4,drawbox=x=0:y={height-245}:w={width}:h=245:color=black@0.52:t=fill"
+    )
+    if draw_texts:
+        bg_chain += "," + ",".join(draw_texts)
+
+    if template == "A_still":
+        # Chế độ siêu nhẹ: render 1fps tĩnh -> xuất video 2 tiếng chỉ tốn ~45 giây!
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-loop", "1", "-framerate", "1", "-i", str(cover_image),
+            "-i", str(audio_wav),
+            "-vf", bg_chain,
+            "-t", f"{dur:.3f}",
+            *enc_args, "-r", "1",
+            "-c:a", "aac", "-b:a", "160k",
+            "-shortest", "-movflags", "+faststart",
+            str(out_mp4),
+        ]
+    else:
+        # Chế độ A_wave: Ảnh bìa + thanh sóng âm thanh mượt chạy theo giọng đọc
+        fc = (
+            f"[0:v]{bg_chain}[bg];"
+            f"[1:a]showwaves=s={width - 180}x82:mode=cline:rate={fps}:colors=0xFFE082@0.85[wave];"
+            f"[bg][wave]overlay=90:{height - 102}:shortest=1[vout]"
+        )
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-loop", "1", "-framerate", str(fps), "-i", str(cover_image),
+            "-i", str(audio_wav),
+            "-filter_complex", fc,
+            "-map", "[vout]", "-map", "1:a",
+            "-t", f"{dur:.3f}",
+            *enc_args,
+            "-c:a", "aac", "-b:a", "160k",
+            "-movflags", "+faststart",
+            str(out_mp4),
+        ]
+
+    run_ffmpeg(cmd, "AudiobookRender")
+    print(f"[VIDEO] ✓ Đã xuất video Audiobook ({dur/60:.1f} phút) -> {out_mp4}")
+    return out_mp4

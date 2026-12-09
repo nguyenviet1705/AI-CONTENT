@@ -1,0 +1,10 @@
+# Local binaries, archives, caches, and verification/audit outputs
+VieNeuTTS/
+VieNeuTTS.zip
+audit_evidence/
+verification_evidence/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.tmp
+*.bak
