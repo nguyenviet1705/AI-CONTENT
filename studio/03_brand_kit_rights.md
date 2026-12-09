@@ -9,9 +9,21 @@
 | Loại tài sản | Tên / Nguồn | Giấy phép & Phạm vi thương mại | Ghi chú vận hành |
 |---|---|---|---|
 | **Giọng đọc TTS** | `VieNeu-TTS v3 Turbo` (`vieneu` v3.8.6) | Apache-2.0 (mã nguồn mở, dùng thương mại) | Khuyến nghị clone **giọng thật của chính bạn** (thu mẫu 6–8s) để tránh trùng giọng đại trà và không vi phạm quyền giọng người khác. |
-| **Font chữ** | `BeVietnamPro` (Regular / Medium / SemiBold / Bold) | SIL Open Font License (OFL 1.1 — có sẵn trong gói `VieNeuTTS`) | Hỗ trợ dấu tiếng Việt hoàn hảo cho Thumbnail & phụ đề `.ass`. |
-| **Tạo ảnh minh họa** | `SDXL-Lightning` (ByteDance / Stability) chạy trên Colab | Open weights (kiểm tra điều khoản thương mại theo phiên bản checkpoint SDXL) | Dùng cho 3–5 ảnh POV tối giản + ảnh bìa truyện. |
-| **Âm thanh nền khởi động** | `studio_core/starter_audio.py` (tự tổng hợp bằng NumPy/SciPy) | 100% tự tạo (Original — không dính Content ID) | Tạo sẵn drone tối, tiếng mưa, tiếng đèn rè, tiếng tim đập, tiếng gõ cửa, boom impact để chạy test **ngay lập tức** khi chưa kịp tải kho nhạc. |
+| **Font chữ** | `BeVietnamPro` (NB01), `PlayfairDisplay-Bold` & `Spectral-Bold` (NB02), `Lora-Bold` (NB03) | SIL Open Font License (OFL 1.1) | Hỗ trợ 100% dấu tiếng Việt cho tên kênh góc video, Thumbnail & phụ đề `.ass`. |
+| **Tạo ảnh minh họa** | `SDXL-Lightning` (ByteDance / Stability) hoặc ảnh người dùng tự tải vào `scenes/` | Open weights / Ảnh tự sở hữu | Hỗ trợ 3 chế độ trên `NB02`: AI SDXL / Ảnh tự tải / Nền tối 0 GPU. |
+| **Kho âm thanh 35 file + AI SFX** | `studio_core/starter_audio.py` (35 file tự tổng hợp) + `sfx_ai_gen.py` (`AudioLDM` 0đ trên T4) | 100% tự tạo (Original — không dính Content ID) | Gồm **4 bản nhạc kinh dị**, **4 ambience**, **24 SFX kinh dị đủ bối cảnh** (phòng trọ, bệnh viện, rừng núi, cao trào) + tự sinh SFX riêng qua `[SFX: ten | mô tả tiếng Anh]`. |
+
+### Danh sách 24 SFX kinh dị có sẵn ngay (dùng bằng `[SFX: ten]`)
+- **Nhà / Phòng trọ / Cửa:** `go_cua`, `cua_keo_ket`, `tieng_rac`, `khoa_cua_lach_cach`, `quat_tran_keu`, `nuoc_nho_giot`, `den_tat_bup`
+- **Chuyển động / Sự hiện diện:** `buoc_chan`, `go_bon_nhip`, `tieng_keo_le`, `tieng_cao_tuong`, `kim_loai_roi`, `tieng_tho`, `nhip_tim`
+- **Cao trào điện ảnh:** `riser_cang`, `boom_impact`, `stinger_giat`, `sub_drop`, `static_glitch`, `chuong_dien_thoai_rung`
+- **Bệnh viện / Đêm khuya:** `may_nhip_tim_bip`, `gio_rit_khe_cua`, `sam_xa`, `dong_ho_tich_tac`
+
+### 4 bản nhạc nền kinh dị có sẵn (`assets/music/horror/`)
+1. `starter_heavy_horror_drone.wav` — Phòng trọ đêm nặng đô (sub-bass 41Hz + tritone)
+2. `starter_horror_tension_pulse.wav` — Sinh tồn truy đuổi (mạch trầm 54 BPM dồn dập)
+3. `starter_horror_ghost_piano.wav` — Tâm linh ám ảnh (piano tối lẻ nốt vang rộng)
+4. `starter_dark_drone.wav` — Không khí tối cổ điển
 
 ---
 
@@ -53,7 +65,7 @@ Vì bạn **chưa có kho nhạc nền**, hãy làm đúng 1 lần theo bảng d
 
 ---
 
-## 4. Chính sách tách kênh bắt buộc
-- **Kênh A (Tài sản dài hạn — Nguyên bản):** Chỉ đăng **Luồng 2 (Truyện kinh dị nguyên bản)**. Không bao giờ trộn video reup/remake vào kênh này.
-- **Kênh B (Remake / Bình luận / Review — Chế độ A):** Đăng **Luồng 1 (Video Trung Quốc remake sâu, thay nhạc sạch)**.
-- **Kênh C (Audio Truyện dài):** Đăng **Luồng 3 (Truyện Audio bình thường)** để thuật toán gom đúng tệp khán giả nghe dài/nghe đêm.
+## 4. Chính sách tách kênh bắt buộc (3 tên kênh xuyên suốt trong `config/presets.yaml`)
+- **Kênh A — `ĐÊM LẠNH` (`PlayfairDisplay-Bold`):** Chỉ đăng **Luồng 2 (`NB02` — Truyện kinh dị nguyên bản)**. Không bao giờ trộn video reup/remake vào kênh này.
+- **Kênh B — `PHIM GỌN` (`BeVietnamPro-Bold`):** Đăng **Luồng 1 (`NB01` — Video Trung Quốc remake Chế độ A)**.
+- **Kênh C — `TRẠM ĐÊM` (`Lora-Bold`):** Đăng **Luồng 3 (`NB03` — Truyện Audio dài nghe đêm)**.

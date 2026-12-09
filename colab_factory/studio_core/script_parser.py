@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 SCENE_RE = re.compile(r"^\[SCENE:\s*([A-Za-z0-9_-]+)(?:\s*\|\s*(.+?))?\]$", re.IGNORECASE)
 PAUSE_RE = re.compile(r"^\[(?:NGHỈ|NGHI|PAUSE)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)\s*s?\]$", re.IGNORECASE)
 MUTE_RE = re.compile(r"^\[(?:NHẠC\s*TẮT|NHAC\s*TAT|MUSIC\s*MUTE)\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)\s*s?\]$", re.IGNORECASE)
-SFX_RE = re.compile(r"^\[SFX\s*:\s*([A-Za-z0-9_.\-\s]+)\]$", re.IGNORECASE)
+SFX_RE = re.compile(r"^\[SFX\s*:\s*([A-Za-z0-9_.\-\s]+?)(?:\s*\|\s*(.+?))?\]$", re.IGNORECASE)
 VOICE_RE = re.compile(r"^\[VOICE\s*:\s*([A-Za-z0-9_\-\s]+)\]$", re.IGNORECASE)
 
 
@@ -28,6 +28,7 @@ class ScriptEvent:
     scene_prompt: str = ""
     duration: float = 0.0
     sfx_name: str = ""
+    sfx_prompt: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -78,7 +79,8 @@ def parse_horror_script(script_text: str) -> Tuple[List[ScriptEvent], List[Dict[
         m = SFX_RE.match(line)
         if m:
             sfx_name = re.sub(r"\s+", "_", m.group(1).strip().lower())
-            events.append(ScriptEvent(kind="sfx", sfx_name=sfx_name, scene_id=current_scene))
+            sfx_prompt = (m.group(2) or "").strip()
+            events.append(ScriptEvent(kind="sfx", sfx_name=sfx_name, sfx_prompt=sfx_prompt, scene_id=current_scene))
             continue
 
         # Xử lý trường hợp có thẻ inline kiểu [NGHỈ 1s] nằm giữa dòng lời thoại
@@ -97,7 +99,9 @@ def parse_horror_script(script_text: str) -> Tuple[List[ScriptEvent], List[Dict[
                 continue
             sm = SFX_RE.match(part)
             if sm:
-                events.append(ScriptEvent(kind="sfx", sfx_name=re.sub(r"\s+", "_", sm.group(1).strip().lower()), scene_id=current_scene))
+                sfx_name = re.sub(r"\s+", "_", sm.group(1).strip().lower())
+                sfx_prompt = (sm.group(2) or "").strip()
+                events.append(ScriptEvent(kind="sfx", sfx_name=sfx_name, sfx_prompt=sfx_prompt, scene_id=current_scene))
                 continue
             events.append(ScriptEvent(kind="speech", text=part, voice=current_voice, scene_id=current_scene))
 

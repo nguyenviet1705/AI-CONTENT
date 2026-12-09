@@ -1,6 +1,7 @@
 # Local binaries, archives, caches, and verification/audit outputs
 VieNeuTTS/
 VieNeuTTS.zip
+assets/
 audit_evidence/
 verification_evidence/
 __pycache__/

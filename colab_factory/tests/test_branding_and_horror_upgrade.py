@@ -189,3 +189,90 @@ def test_nb02_heavy_horror_sound_design_whisper_and_episode_custom_sfx(tmp_path:
         assert sha256_file(job / "step5_master_audio_4track.wav") != wav_h1
     finally:
         env["CKPT"].release_lock()
+
+
+def test_starter_audio_pack_generates_all_35_valid_audible_wavs(tmp_path: Path):
+    import numpy as np
+    import soundfile as sf
+    from studio_core.colab_env import validate_media
+    from studio_core.starter_audio import STARTER_HORROR_SFX_NAMES, ensure_starter_audio_pack
+
+    pack = ensure_starter_audio_pack(tmp_path)
+    assert len(pack) == 35
+    assert len(STARTER_HORROR_SFX_NAMES) == 24
+    for rel, wav_p in pack.items():
+        assert wav_p.exists(), f"Missing {rel}"
+        info = validate_media(wav_p, kind="wav")
+        assert info["duration"] > 0.4, f"Too short: {rel} ({info['duration']}s)"
+        data, sr = sf.read(str(wav_p), dtype="float32")
+        assert sr == 48000
+        rms = float(np.sqrt(np.mean(data ** 2)))
+        assert rms > 0.005, f"Nearly silent starter asset: {rel} (rms={rms})"
+
+
+def test_nb02_inline_sfx_prompt_and_audioldm_auto_generation_cached(tmp_path: Path):
+    from studio_core import sfx_ai_gen, tts_vieneu
+    from studio_core.script_parser import parse_horror_script
+
+    # 1. Verify parser handles both [SFX: name] and [SFX: name | custom English prompt]
+    evs, _ = parse_horror_script(
+        "[SCENE: 01 | Room]\n[SFX: go_cua]\n[SFX: co_dong_bong_da | stadium crowd cheering in bucket]\nXin chào.\n"
+    )
+    sfx_evs = [e for e in evs if e.kind == "sfx"]
+    assert len(sfx_evs) == 2
+    assert sfx_evs[0].sfx_name == "go_cua" and sfx_evs[0].sfx_prompt == ""
+    assert sfx_evs[1].sfx_name == "co_dong_bong_da" and "stadium crowd" in sfx_evs[1].sfx_prompt
+
+    # 2. Verify NB02 Step 5 invokes AudioLDMSFXGenerator once for missing custom SFX, then caches
+    ws = init_test_workspace(tmp_path)
+    CountingMockTTS.calls.clear()
+    ai_calls = []
+
+    class FakeAudioLDM:
+        def __init__(self, **_):
+            pass
+
+        def generate(self, prompt, out_wav, **_):
+            ai_calls.append((Path(out_wav).name, prompt))
+            return make_tone_wav(Path(out_wav), seconds=0.8, freq=620.0)
+
+        def close(self):
+            pass
+
+    env = {"ROOT": ws, "HW": {"cuda": True, "nvenc": False}}
+    exec_notebook_cell(
+        "NB02*.ipynb",
+        "Cấu hình Tập Kinh Dị",
+        env,
+        {
+            'IMAGE_SOURCE_MODE = "Tự vẽ bằng AI - SDXL GPU (ai_sdxl)"':
+            'IMAGE_SOURCE_MODE = "Nền tối đơn giản - 0 GPU (fallback)"'
+        },
+    )
+    try:
+        job = env["JOB_DIR"]
+        (job / "sample_final_script.md").write_text(
+            "[SCENE: 01 | Dark room]\n"
+            "[SFX: co_dong_bong_da | stadium crowd cheering through tiny bluetooth speaker]\n"
+            "Tiếng cổ động viên vang lên từ chiếc thùng.\n",
+            encoding="utf-8",
+        )
+        with patch.object(tts_vieneu, "VieNeuEngine", CountingMockTTS), patch.object(
+            sfx_ai_gen, "AudioLDMSFXGenerator", FakeAudioLDM
+        ):
+            exec_notebook_cell("NB02*.ipynb", "Bước 2: Nạp & Kiểm tra", env, {"USE_SAMPLE_DEMO = False": "USE_SAMPLE_DEMO = True"})
+            exec_notebook_cell("NB02*.ipynb", "Bước 3: Tổng Hợp Giọng Đọc", env)
+            exec_notebook_cell("NB02*.ipynb", "Bước 4: Tạo 3–5 Ảnh POV", env)
+            exec_notebook_cell("NB02*.ipynb", "Bước 5: Tự Động Sound Design", env)
+            assert len(ai_calls) == 1
+            assert ai_calls[0][0] == "co_dong_bong_da.wav"
+            assert "bluetooth speaker" in ai_calls[0][1]
+            assert (job / "sfx" / "co_dong_bong_da.wav").exists()
+            assert full_decode_ok(env["final_mp4"])[0]
+
+            # Warm re-run: custom SFX already exists in job/sfx/ -> 0 new AI calls!
+            ai_calls.clear()
+            exec_notebook_cell("NB02*.ipynb", "Bước 5: Tự Động Sound Design", env)
+            assert ai_calls == []
+    finally:
+        env["CKPT"].release_lock()

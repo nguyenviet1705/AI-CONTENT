@@ -1,7 +1,8 @@
-"""Bộ sinh kho nhạc nền, ambience và SFX 100% sạch bản quyền (tự tổng hợp bằng NumPy/SciPy).
+"""Bộ sinh kho nhạc nền, ambience và 24 SFX kinh dị + studio 100% sạch bản quyền (NumPy/SciPy).
 
-Mục đích: Giúp người dùng chưa có kho nhạc nền vẫn chạy được ngay cả 3 luồng Colab từ Ngày 1.
-Chỉ tạo những file chưa tồn tại — tuyệt đối không ghi đè nhạc thật tải từ YouTube Audio Library / Pixabay.
+Mục đích: Giúp người dùng chưa có kho nhạc nền/SFX vẫn sản xuất được ngay cả 3 luồng Colab từ Ngày 1
+với không khí kinh dị nặng đô và đa dạng bối cảnh (phòng trọ, chung cư, bệnh viện, rừng núi, tâm linh).
+Chỉ tạo những file chưa tồn tại — tuyệt đối không ghi đè nhạc/SFX thật tải từ YouTube Audio Library / Pixabay.
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ def _crossfade_loop(signal: np.ndarray, fade_samples: int) -> np.ndarray:
     fade = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
     body = signal[:-fade_samples].copy()
     tail = signal[-fade_samples:]
+    if signal.ndim == 2:
+        fade = fade[:, None]
     body[:fade_samples] = body[:fade_samples] * fade + tail * (1.0 - fade)
     return body
 
@@ -54,6 +57,25 @@ def _butter_filter(x: np.ndarray, sr: int, cutoff, btype: str = "low", order: in
     return filtfilt(b, a, x).astype(np.float32)
 
 
+def _add_dark_reverb(x: np.ndarray, sr: int = 48000, decay: float = 0.42, wet: float = 0.35) -> np.ndarray:
+    """Thêm vang phòng tối đa phản xạ (multi-tap room reverb) cho SFX & piano kinh dị có chiều sâu."""
+    taps_ms = [29, 53, 89, 137, 211, 317, 449]
+    pad = int(sr * 0.65)
+    out = np.zeros(len(x) + pad, dtype=np.float32)
+    out[: len(x)] = x
+    rev = np.zeros_like(out)
+    for i, ms in enumerate(taps_ms):
+        d = int(sr * ms / 1000.0)
+        g = (decay ** (i + 1)) * (1.0 if i % 2 == 0 else -0.88)
+        rev[d : d + len(x)] += x * g
+    rev = _butter_filter(rev, sr, 2400.0, "low", 2)
+    return (out + rev * wet).astype(np.float32)
+
+
+# ==============================================================================
+# 1. NHẠC NỀN (4 TRACK KINH DỊ + REMAKE + AUDIOBOOK)
+# ==============================================================================
+
 def _synth_dark_drone(sr: int = 48000, duration: float = 60.0) -> np.ndarray:
     rng = np.random.default_rng(101)
     t = np.linspace(0, duration, int(sr * duration), endpoint=False, dtype=np.float32)
@@ -61,11 +83,78 @@ def _synth_dark_drone(sr: int = 48000, duration: float = 60.0) -> np.ndarray:
     lfo2 = 0.5 + 0.5 * np.sin(2 * np.pi * 0.083 * t + 1.2)
     sub = 0.45 * np.sin(2 * np.pi * 55.0 * t)
     fifth = 0.25 * np.sin(2 * np.pi * 82.41 * t + 0.4 * np.sin(2 * np.pi * 0.07 * t))
-    eerie = 0.14 * lfo1 * np.sin(2 * np.pi * 116.54 * t)  # tritone nhẹ tạo rợn
+    eerie = 0.14 * lfo1 * np.sin(2 * np.pi * 116.54 * t)
     air = 0.12 * lfo2 * _butter_filter(_make_pink_noise(len(t), rng), sr, [120, 650], "band", 2)
-    mix = sub + fifth + eerie + air
-    mix = _butter_filter(mix, sr, 900.0, "low", 2)
+    mix = _butter_filter(sub + fifth + eerie + air, sr, 900.0, "low", 2)
     return _crossfade_loop(mix * 0.55, int(sr * 2.5))
+
+
+def _synth_heavy_horror_drone(sr: int = 48000, duration: float = 60.0) -> np.ndarray:
+    """Nhạc nền kinh dị nặng đô: sub-bass sâu 41Hz, tritone rợn, kim loại kéo trầm & sóng gió tối."""
+    rng = np.random.default_rng(109)
+    n = int(sr * duration)
+    t = np.linspace(0, duration, n, endpoint=False, dtype=np.float32)
+    lfo1 = 0.45 + 0.55 * np.sin(2 * np.pi * 0.042 * t)
+    lfo2 = 0.35 + 0.65 * (0.5 + 0.5 * np.sin(2 * np.pi * 0.073 * t + 0.9)) ** 2
+    sub = 0.52 * np.sin(2 * np.pi * 41.2 * t + 0.3 * np.sin(2 * np.pi * 0.06 * t))
+    fifth = 0.24 * np.sin(2 * np.pi * 61.74 * t)
+    tritone = 0.18 * lfo1 * np.sin(2 * np.pi * 87.31 * t)
+    dissonance = 0.10 * lfo2 * np.sin(2 * np.pi * 185.0 * t + 0.6 * np.sin(2 * np.pi * 0.19 * t))
+    dark_air = 0.18 * lfo2 * _butter_filter(_make_pink_noise(n, rng), sr, [85, 520], "band", 2)
+    bow_shimmer = 0.09 * lfo1 * _butter_filter(_make_pink_noise(n, rng), sr, [900, 2100], "band", 2)
+    mix = _butter_filter(sub + fifth + tritone + dissonance + dark_air + bow_shimmer, sr, 1800.0, "low", 2)
+    return _crossfade_loop(mix * 0.62, int(sr * 3.0))
+
+
+def _synth_horror_tension_pulse(sr: int = 48000, duration: float = 60.0) -> np.ndarray:
+    """Nhạc nền kinh dị sinh tồn / truy đuổi: mạch bass trầm 54 BPM dồn dập + hợp âm kéo căng."""
+    rng = np.random.default_rng(112)
+    n = int(sr * duration)
+    t = np.linspace(0, duration, n, endpoint=False, dtype=np.float32)
+    beat_hz = 54.0 / 60.0
+    pulse_env = 0.35 + 0.65 * (0.5 + 0.5 * np.sin(2 * np.pi * beat_hz * t)) ** 4
+    sub_pulse = 0.48 * np.sin(2 * np.pi * 49.0 * t) * pulse_env
+    cello = 0.22 * np.sin(2 * np.pi * 73.42 * t + 0.25 * np.sin(2 * np.pi * 0.11 * t))
+    tension_minor2 = 0.16 * np.sin(2 * np.pi * 77.78 * t) * (0.4 + 0.6 * np.sin(2 * np.pi * 0.05 * t) ** 2)
+    scrape = 0.12 * _butter_filter(_make_pink_noise(n, rng), sr, [320, 1450], "band", 2) * (0.3 + 0.7 * pulse_env)
+    mix = _butter_filter(sub_pulse + cello + tension_minor2 + scrape, sr, 1500.0, "low", 2)
+    return _crossfade_loop(mix * 0.62, int(sr * 2.5))
+
+
+def _synth_horror_ghost_piano(sr: int = 48000, duration: float = 60.0) -> np.ndarray:
+    """Nhạc nền tâm linh ám ảnh: nốt piano lẻ trầm hơi lệch tông vang xa trên nền pad tối."""
+    rng = np.random.default_rng(115)
+    n = int(sr * duration)
+    t = np.linspace(0, duration, n, endpoint=False, dtype=np.float32)
+    pad = (
+        0.30 * np.sin(2 * np.pi * 55.0 * t)
+        + 0.18 * np.sin(2 * np.pi * 65.41 * t)
+        + 0.10 * _butter_filter(_make_pink_noise(n, rng), sr, [120, 620], "band", 2)
+    )
+    piano = np.zeros(n, dtype=np.float32)
+    # Chuỗi nốt thứ u ám thưa thớt (A minor / Phrygian) hơi detune tạo cảm giác đàn cũ
+    notes = [
+        (2.0, 220.0), (6.5, 233.08), (11.2, 196.0), (16.5, 164.81),
+        (23.0, 220.0), (27.8, 261.63), (33.5, 233.08), (39.0, 174.61),
+        (45.5, 220.0), (51.0, 164.81), (55.2, 146.83),
+    ]
+    for start_s, freq in notes:
+        dur_n = 4.6
+        m = min(int(sr * dur_n), n - int(start_s * sr))
+        if m <= 0:
+            continue
+        tt = np.linspace(0, m / sr, m, endpoint=False, dtype=np.float32)
+        env = np.minimum(1.0, tt / 0.02) * np.exp(-tt * 0.95)
+        tone = (
+            0.55 * np.sin(2 * np.pi * freq * tt)
+            + 0.25 * np.sin(2 * np.pi * (freq * 0.996) * tt)
+            + 0.15 * np.sin(2 * np.pi * (freq * 2.003) * tt) * np.exp(-tt * 1.6)
+        ) * env
+        idx = int(start_s * sr)
+        piano[idx : idx + m] += tone * 0.34
+    piano_rev = _add_dark_reverb(piano, sr=sr, decay=0.55, wet=0.52)[:n]
+    mix = _butter_filter(pad + piano_rev, sr, 2400.0, "low", 2)
+    return _crossfade_loop(mix * 0.60, int(sr * 3.0))
 
 
 def _synth_warm_pad(sr: int = 48000, duration: float = 60.0, base_freqs=(130.81, 164.81, 196.0, 246.94)) -> np.ndarray:
@@ -79,6 +168,10 @@ def _synth_warm_pad(sr: int = 48000, duration: float = 60.0, base_freqs=(130.81,
     mix = _butter_filter(mix, sr, 1200.0, "low", 2)
     return _crossfade_loop(mix * 0.65, int(sr * 3.0))
 
+
+# ==============================================================================
+# 2. AMBIENCE (4 TIẾNG MÔI TRƯỜNG CHẠY NỀN)
+# ==============================================================================
 
 def _synth_rain(sr: int = 48000, duration: float = 45.0) -> np.ndarray:
     rng = np.random.default_rng(202)
@@ -110,6 +203,22 @@ def _synth_night_wind(sr: int = 48000, duration: float = 45.0) -> np.ndarray:
     return _crossfade_loop((low * 0.6 + mid * 0.35 * gust) * 0.55, int(sr * 2.5))
 
 
+def _synth_cold_room_tone(sr: int = 48000, duration: float = 40.0) -> np.ndarray:
+    """Nền không khí phòng kín / tầng hầm lạnh lẽo rất trầm (room tone)."""
+    rng = np.random.default_rng(408)
+    n = int(sr * duration)
+    pink = _make_pink_noise(n, rng)
+    t = np.linspace(0, duration, n, endpoint=False, dtype=np.float32)
+    rumble = _butter_filter(pink, sr, [45, 220], "band", 2) * 0.55
+    air = _butter_filter(pink, sr, [240, 850], "band", 2) * 0.15
+    breath = 0.8 + 0.2 * np.sin(2 * np.pi * 0.04 * t)
+    return _crossfade_loop((rumble + air) * breath * 0.50, int(sr * 2.0))
+
+
+# ==============================================================================
+# 3. 24 SFX KINH DỊ ĐA BỐI CẢNH + CHUÔNG CHUYỂN CHƯƠNG
+# ==============================================================================
+
 def _synth_door_knock(sr: int = 48000) -> np.ndarray:
     rng = np.random.default_rng(505)
     total = np.zeros(int(sr * 2.2), dtype=np.float32)
@@ -124,7 +233,7 @@ def _synth_door_knock(sr: int = 48000) -> np.ndarray:
         ) * env * (0.9 + 0.1 * idx)
         s = int(start_s * sr)
         total[s : s + len(wood)] += wood
-    return total * 0.85
+    return _add_dark_reverb(total * 0.85, sr=sr, decay=0.42, wet=0.35)
 
 
 def _synth_footsteps(sr: int = 48000) -> np.ndarray:
@@ -136,33 +245,111 @@ def _synth_footsteps(sr: int = 48000) -> np.ndarray:
         env = np.exp(-t * 22.0)
         thud = 0.65 * np.sin(2 * np.pi * (85.0 + i * 4) * t) * np.exp(-t * 28.0)
         grit = 0.45 * _butter_filter(rng.standard_normal(len(t)).astype(np.float32), sr, [500, 3200], "band", 2) * env
-        step = (thud + grit) * (0.7 + 0.08 * i)
+        step = (thud + grit) * (0.7 + 0.09 * i)
         s = int(start_s * sr)
         total[s : s + len(step)] += step
-    return total * 0.85
+    return _add_dark_reverb(total * 0.85, sr=sr, decay=0.38, wet=0.30)
+
+
+def _synth_four_beat_taps(sr: int = 48000) -> np.ndarray:
+    """4 tiếng cộc-cộc-cộc-cộc dồn nhịp khô lạnh rồi ngừng rồi lặp lại (bò trên nền/trần gạch)."""
+    rng = np.random.default_rng(612)
+    total = np.zeros(int(sr * 3.1), dtype=np.float32)
+    starts = [0.10, 0.34, 0.58, 0.82, 1.55, 1.79, 2.03, 2.27]
+    for i, st in enumerate(starts):
+        dur = 0.11
+        t = np.linspace(0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+        env = np.exp(-t * 48.0)
+        f = 420.0 + (i % 4) * 42.0
+        click = (
+            0.60 * np.sin(2 * np.pi * f * t * np.exp(-t * 6.0))
+            + 0.40 * _butter_filter(rng.standard_normal(len(t)).astype(np.float32), sr, [750, 3600], "band", 2)
+        ) * env * (0.78 + 0.05 * i)
+        s = int(st * sr)
+        total[s : s + len(click)] += click
+    return _add_dark_reverb(total * 0.88, sr=sr, decay=0.45, wet=0.38)
+
+
+def _synth_dragging(sr: int = 48000) -> np.ndarray:
+    """Tiếng kéo lê vật nặng / túi vải sột soạt chậm trên nền xi măng."""
+    rng = np.random.default_rng(618)
+    dur = 2.6
+    n = int(sr * dur)
+    pink = _make_pink_noise(n, rng)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    scrape = _butter_filter(pink, sr, [240, 2200], "band", 2)
+    rumble = _butter_filter(pink, sr, [60, 260], "band", 2)
+    env = (np.sin(np.pi * t / dur) ** 0.7) * (0.65 + 0.35 * np.sin(2 * np.pi * 2.4 * t))
+    return _add_dark_reverb((scrape * 0.65 + rumble * 0.45) * env * 0.85, sr=sr, decay=0.40, wet=0.30)
+
+
+def _synth_wall_scratch(sr: int = 48000) -> np.ndarray:
+    """Tiếng móng tay cào rít lạnh dọc tường gạch."""
+    rng = np.random.default_rng(624)
+    dur = 1.9
+    n = int(sr * dur)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    noise = _butter_filter(rng.standard_normal(n).astype(np.float32), sr, [1800, 6200], "band", 3)
+    screech_f = 2400.0 + 700.0 * np.sin(2 * np.pi * 3.1 * t)
+    screech = np.sin(2 * np.pi * np.cumsum(screech_f) / sr) * 0.25
+    env = np.sin(np.pi * t / dur) ** 0.9 * (0.55 + 0.45 * np.abs(np.sin(2 * np.pi * 5.2 * t)))
+    return _add_dark_reverb((noise * 0.75 + screech) * env * 0.75, sr=sr, decay=0.45, wet=0.35)
 
 
 def _synth_heartbeat(sr: int = 48000) -> np.ndarray:
-    total = np.zeros(int(sr * 3.6), dtype=np.float32)
-    beats = [(0.1, 1.0), (0.36, 0.72), (1.15, 1.0), (1.41, 0.72), (2.2, 1.05), (2.46, 0.78)]
+    total = np.zeros(int(sr * 3.8), dtype=np.float32)
+    # Tim đập nhanh dần tạo cảm giác hoảng loạn
+    beats = [
+        (0.10, 0.95), (0.35, 0.70),
+        (1.10, 1.00), (1.34, 0.74),
+        (1.98, 1.05), (2.20, 0.78),
+        (2.74, 1.12), (2.94, 0.84),
+    ]
     for start_s, amp in beats:
-        dur = 0.25
+        dur = 0.24
         t = np.linspace(0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
-        freq = 68.0 * np.exp(-t * 3.5) + 32.0
+        freq = 70.0 * np.exp(-t * 3.6) + 32.0
         pulse = np.sin(2 * np.pi * np.cumsum(freq) / sr) * np.exp(-t * 16.0) * amp
         s = int(start_s * sr)
         total[s : s + len(pulse)] += pulse
-    return _butter_filter(total, sr, 240.0, "low", 2) * 0.9
+    return _butter_filter(total, sr, 240.0, "low", 2) * 0.92
 
 
 def _synth_boom_impact(sr: int = 48000) -> np.ndarray:
     rng = np.random.default_rng(707)
-    dur = 2.8
+    dur = 3.0
     t = np.linspace(0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
-    freq = 95.0 * np.exp(-t * 3.2) + 34.0
-    sub = np.sin(2 * np.pi * np.cumsum(freq) / sr) * np.exp(-t * 1.4)
-    hit = _butter_filter(rng.standard_normal(len(t)).astype(np.float32), sr, 600.0, "low", 2) * np.exp(-t * 8.5)
-    return (sub * 0.8 + hit * 0.45) * 0.9
+    freq = 98.0 * np.exp(-t * 3.2) + 32.0
+    sub = np.sin(2 * np.pi * np.cumsum(freq) / sr) * np.exp(-t * 1.35)
+    hit = _butter_filter(rng.standard_normal(len(t)).astype(np.float32), sr, 750.0, "low", 2) * np.exp(-t * 8.0)
+    return _add_dark_reverb((sub * 0.82 + hit * 0.48) * 0.92, sr=sr, decay=0.50, wet=0.35)
+
+
+def _synth_stinger_screech(sr: int = 48000) -> np.ndarray:
+    """Cú giật dây đàn/kim loại nghịch tai sắc lạnh (horror stinger)."""
+    rng = np.random.default_rng(715)
+    dur = 1.8
+    n = int(sr * dur)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    env = np.minimum(1.0, t / 0.015) * np.exp(-t * 2.2)
+    f1 = 780.0 * (1.0 + 0.08 * np.sin(2 * np.pi * 9.0 * t))
+    f2 = 826.0 * (1.0 + 0.06 * np.sin(2 * np.pi * 11.0 * t))
+    metal = (
+        0.45 * np.sin(2 * np.pi * np.cumsum(f1) / sr)
+        + 0.45 * np.sin(2 * np.pi * np.cumsum(f2) / sr)
+        + 0.28 * np.sin(2 * np.pi * 1610.0 * t)
+        + 0.25 * _butter_filter(rng.standard_normal(n).astype(np.float32), sr, [1200, 4800], "band", 2)
+    )
+    return _add_dark_reverb(metal * env * 0.82, sr=sr, decay=0.52, wet=0.45)
+
+
+def _synth_sub_drop(sr: int = 48000) -> np.ndarray:
+    """Cú tụt tần số sub-bass sâu lạnh người (tắt điện / rớt tim)."""
+    dur = 2.4
+    t = np.linspace(0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+    freq = 115.0 * np.exp(-t * 1.4) + 26.0
+    sig = np.sin(2 * np.pi * np.cumsum(freq) / sr) * np.minimum(1.0, t / 0.04) * np.exp(-t * 1.1)
+    return sig * 0.92
 
 
 def _synth_static_glitch(sr: int = 48000) -> np.ndarray:
@@ -171,7 +358,7 @@ def _synth_static_glitch(sr: int = 48000) -> np.ndarray:
     t = np.linspace(0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
     noise = _butter_filter(rng.standard_normal(len(t)).astype(np.float32), sr, [700, 4800], "band", 2)
     gate = ((np.sin(2 * np.pi * 24 * t) > -0.2).astype(np.float32)) * np.sin(np.pi * t / dur)
-    return noise * gate * 0.55
+    return noise * gate * 0.60
 
 
 def _synth_door_creak(sr: int = 48000) -> np.ndarray:
@@ -179,38 +366,9 @@ def _synth_door_creak(sr: int = 48000) -> np.ndarray:
     t = np.linspace(0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
     f0 = 310.0 + 180.0 * np.sin(2 * np.pi * 0.7 * t) + 35.0 * np.sin(2 * np.pi * 11.0 * t)
     phase = 2 * np.pi * np.cumsum(f0) / sr
-    creak = (0.5 * np.sin(phase) + 0.35 * np.sin(2.03 * phase) + 0.2 * np.sin(3.11 * phase))
+    creak = 0.5 * np.sin(phase) + 0.35 * np.sin(2.03 * phase) + 0.2 * np.sin(3.11 * phase)
     env = np.sin(np.pi * t / dur) ** 1.4
-    return _butter_filter(creak * env, sr, [240, 2600], "band", 2) * 0.6
-
-
-def _synth_chapter_chime(sr: int = 48000) -> np.ndarray:
-    dur = 2.2
-    t = np.linspace(0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
-    chime = (
-        0.55 * np.sin(2 * np.pi * 523.25 * t) * np.exp(-t * 2.1)
-        + 0.35 * np.sin(2 * np.pi * 783.99 * t) * np.exp(-t * 2.6)
-        + 0.20 * np.sin(2 * np.pi * 1046.5 * t) * np.exp(-t * 3.4)
-    )
-    attack = np.minimum(1.0, t / 0.015)
-    return chime * attack * 0.7
-
-
-def _synth_heavy_horror_drone(sr: int = 48000, duration: float = 60.0) -> np.ndarray:
-    """Nhạc nền kinh dị nặng đô: sub-bass sâu 41Hz, tritone rợn, tiếng kim loại kéo trầm & sóng gió tối."""
-    rng = np.random.default_rng(109)
-    n = int(sr * duration)
-    t = np.linspace(0, duration, n, endpoint=False, dtype=np.float32)
-    lfo1 = 0.45 + 0.55 * np.sin(2 * np.pi * 0.042 * t)
-    lfo2 = 0.35 + 0.65 * (0.5 + 0.5 * np.sin(2 * np.pi * 0.073 * t + 0.9)) ** 2
-    sub = 0.52 * np.sin(2 * np.pi * 41.2 * t + 0.3 * np.sin(2 * np.pi * 0.06 * t))
-    fifth = 0.24 * np.sin(2 * np.pi * 61.74 * t)
-    tritone = 0.18 * lfo1 * np.sin(2 * np.pi * 87.31 * t)
-    dissonance = 0.10 * lfo2 * np.sin(2 * np.pi * 185.0 * t + 0.6 * np.sin(2 * np.pi * 0.19 * t))
-    dark_air = 0.18 * lfo2 * _butter_filter(_make_pink_noise(n, rng), sr, [85, 520], "band", 2)
-    bow_shimmer = 0.09 * lfo1 * _butter_filter(_make_pink_noise(n, rng), sr, [900, 2100], "band", 2)
-    mix = _butter_filter(sub + fifth + tritone + dissonance + dark_air + bow_shimmer, sr, 1800.0, "low", 2)
-    return _crossfade_loop(mix * 0.62, int(sr * 3.0))
+    return _add_dark_reverb(_butter_filter(creak * env, sr, [240, 2600], "band", 2) * 0.65, sr=sr, decay=0.40, wet=0.30)
 
 
 def _synth_riser_tension(sr: int = 48000) -> np.ndarray:
@@ -242,7 +400,7 @@ def _synth_wall_crack(sr: int = 48000) -> np.ndarray:
         snap = (burst * 0.75 + 0.35 * np.sin(2 * np.pi * 240.0 * tt * np.exp(-tt * 14.0))) * np.exp(-tt * 38.0) * gain
         idx = int(start_s * sr)
         out[idx : idx + m] += snap
-    return out * 0.9
+    return _add_dark_reverb(out * 0.9, sr=sr, decay=0.38, wet=0.30)
 
 
 def _synth_cold_breath(sr: int = 48000) -> np.ndarray:
@@ -255,7 +413,7 @@ def _synth_cold_breath(sr: int = 48000) -> np.ndarray:
     t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
     inhale = np.exp(-((t - 0.75) / 0.32) ** 2) * 0.65
     exhale = np.exp(-((t - 2.10) / 0.48) ** 2) * 0.95
-    return air * (inhale + exhale) * 0.78
+    return air * (inhale + exhale) * 0.80
 
 
 def _synth_metal_drop(sr: int = 48000) -> np.ndarray:
@@ -277,30 +435,219 @@ def _synth_metal_drop(sr: int = 48000) -> np.ndarray:
         idx = int(start_s * sr)
         end = min(n, idx + m)
         out[idx:end] += ring[: end - idx]
-    return out * 0.85
+    return _add_dark_reverb(out * 0.85, sr=sr, decay=0.40, wet=0.30)
+
+
+def _synth_lock_rattle(sr: int = 48000) -> np.ndarray:
+    """Tiếng chốt khóa sắt / chìa khóa xoay lạch cạch ngoài cửa."""
+    rng = np.random.default_rng(915)
+    dur = 1.4
+    n = int(sr * dur)
+    out = np.zeros(n, dtype=np.float32)
+    for start_s, f_base, g in [(0.08, 1650.0, 0.9), (0.24, 2100.0, 0.7), (0.48, 1480.0, 1.0), (0.85, 920.0, 0.85)]:
+        d = 0.14
+        m = int(sr * d)
+        tt = np.linspace(0, d, m, endpoint=False, dtype=np.float32)
+        clink = (
+            0.45 * np.sin(2 * np.pi * f_base * tt)
+            + 0.35 * np.sin(2 * np.pi * (f_base * 1.63) * tt)
+            + 0.30 * _butter_filter(rng.standard_normal(m).astype(np.float32), sr, [1400, 6000], "band", 2)
+        ) * np.exp(-tt * 34.0) * g
+        idx = int(start_s * sr)
+        out[idx : idx + m] += clink
+    return _add_dark_reverb(out * 0.85, sr=sr, decay=0.35, wet=0.25)
+
+
+def _synth_light_switch_pop(sr: int = 48000) -> np.ndarray:
+    """Tiếng bóng đèn huỳnh quang nổ bụp tắt phụt + tiếng điện rè ngắn."""
+    rng = np.random.default_rng(918)
+    dur = 1.1
+    n = int(sr * dur)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    pop = _butter_filter(rng.standard_normal(n).astype(np.float32), sr, [300, 4200], "band", 2) * np.exp(-t * 55.0)
+    buzz = (0.35 * np.sin(2 * np.pi * 100.0 * t) + 0.25 * np.sin(2 * np.pi * 200.0 * t)) * np.exp(-t * 4.5)
+    return _add_dark_reverb((pop * 0.85 + buzz * 0.35) * 0.9, sr=sr, decay=0.35, wet=0.25)
+
+
+def _synth_water_drip(sr: int = 48000) -> np.ndarray:
+    """Tiếng giọt nước rơi chậm vang trong phòng tắm / tầng hầm trống."""
+    total = np.zeros(int(sr * 3.4), dtype=np.float32)
+    for start_s, f0 in [(0.20, 1050.0), (1.35, 1180.0), (2.45, 980.0)]:
+        d = 0.14
+        m = int(sr * d)
+        tt = np.linspace(0, d, m, endpoint=False, dtype=np.float32)
+        freq = f0 + 920.0 * (tt / d) ** 1.3
+        drop = np.sin(2 * np.pi * np.cumsum(freq) / sr) * np.exp(-tt * 30.0)
+        idx = int(start_s * sr)
+        total[idx : idx + m] += drop * 0.78
+    return _add_dark_reverb(total, sr=sr, decay=0.58, wet=0.55)
+
+
+def _synth_ceiling_fan_creak(sr: int = 48000) -> np.ndarray:
+    """Tiếng quạt trần cũ quay cọt kẹt đều đặn trong phòng trọ đêm."""
+    rng = np.random.default_rng(922)
+    dur = 3.6
+    n = int(sr * dur)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    whoosh = _butter_filter(_make_pink_noise(n, rng), sr, [120, 680], "band", 2) * (0.45 + 0.55 * (0.5 + 0.5 * np.sin(2 * np.pi * 1.45 * t)))
+    squeak_gate = (np.sin(2 * np.pi * 1.45 * t) > 0.82).astype(np.float32)
+    squeak = np.sin(2 * np.pi * (860.0 + 90.0 * np.sin(2 * np.pi * 14.0 * t)) * t) * squeak_gate * 0.25
+    env = np.minimum(1.0, t / 0.25) * np.minimum(1.0, (dur - t) / 0.35)
+    return (whoosh * 0.55 + squeak) * env * 0.78
+
+
+def _synth_phone_vibrate(sr: int = 48000) -> np.ndarray:
+    """Tiếng điện thoại rung 2 nhịp trên nền gạch / bàn gỗ."""
+    dur = 1.8
+    n = int(sr * dur)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    gate = ((t >= 0.12) & (t <= 0.62)).astype(np.float32) + ((t >= 0.95) & (t <= 1.45)).astype(np.float32)
+    vib = (0.55 * np.sin(2 * np.pi * 145.0 * t) + 0.35 * np.sin(2 * np.pi * 290.0 * t) + 0.20 * np.sin(2 * np.pi * 72.5 * t))
+    return vib * gate * 0.72
+
+
+def _synth_hospital_monitor(sr: int = 48000) -> np.ndarray:
+    """Tiếng máy đo nhịp tim bệnh viện: 3 nhịp bíp... rồi kéo dài flatline rợn người."""
+    dur = 3.8
+    n = int(sr * dur)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    gate = (
+        ((t >= 0.15) & (t <= 0.29)).astype(np.float32)
+        + ((t >= 0.95) & (t <= 1.09)).astype(np.float32)
+        + ((t >= 1.75) & (t <= 1.89)).astype(np.float32)
+        + ((t >= 2.35) & (t <= 3.65)).astype(np.float32)
+    )
+    beep = np.sin(2 * np.pi * 1020.0 * t) * gate
+    return _add_dark_reverb(beep * 0.55, sr=sr, decay=0.35, wet=0.25)
+
+
+def _synth_wind_howl_crack(sr: int = 48000) -> np.ndarray:
+    """Tiếng gió rít lạnh qua khe cửa hẹp."""
+    rng = np.random.default_rng(928)
+    dur = 3.2
+    n = int(sr * dur)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    f = 420.0 + 210.0 * np.sin(np.pi * t / dur)
+    whistle = np.sin(2 * np.pi * np.cumsum(f) / sr) * 0.30
+    air = _butter_filter(_make_pink_noise(n, rng), sr, [350, 1400], "band", 3) * 0.65
+    env = np.sin(np.pi * t / dur) ** 1.2
+    return _add_dark_reverb((whistle + air) * env * 0.72, sr=sr, decay=0.45, wet=0.35)
+
+
+def _synth_distant_thunder(sr: int = 48000) -> np.ndarray:
+    """Tiếng sấm rền trầm xa trong đêm mưa."""
+    rng = np.random.default_rng(932)
+    dur = 4.2
+    n = int(sr * dur)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    pink = _make_pink_noise(n, rng)
+    rumble = _butter_filter(pink, sr, [32, 190], "band", 2)
+    crack = _butter_filter(pink, sr, [220, 1100], "band", 2) * np.exp(-((t - 0.55) / 0.22) ** 2)
+    env = np.minimum(1.0, t / 0.35) * np.exp(-t * 0.65) * (0.75 + 0.25 * np.sin(2 * np.pi * 2.1 * t))
+    return (rumble * 0.85 + crack * 0.35) * env * 0.92
+
+
+def _synth_midnight_clock(sr: int = 48000) -> np.ndarray:
+    """Tiếng kim đồng hồ tích tắc nặng nề lúc nửa đêm (8 nhịp)."""
+    rng = np.random.default_rng(936)
+    total = np.zeros(int(sr * 4.2), dtype=np.float32)
+    for i in range(8):
+        st = 0.15 + i * 0.50
+        d = 0.04
+        m = int(sr * d)
+        tt = np.linspace(0, d, m, endpoint=False, dtype=np.float32)
+        f = 1950.0 if i % 2 == 0 else 1520.0
+        tick = (
+            0.55 * np.sin(2 * np.pi * f * tt)
+            + 0.45 * _butter_filter(rng.standard_normal(m).astype(np.float32), sr, [1200, 5200], "band", 2)
+        ) * np.exp(-tt * 95.0)
+        idx = int(st * sr)
+        total[idx : idx + m] += tick * 0.85
+    return _add_dark_reverb(total, sr=sr, decay=0.45, wet=0.38)
+
+
+def _synth_chapter_chime(sr: int = 48000) -> np.ndarray:
+    dur = 2.2
+    t = np.linspace(0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+    chime = (
+        0.55 * np.sin(2 * np.pi * 523.25 * t) * np.exp(-t * 2.1)
+        + 0.35 * np.sin(2 * np.pi * 783.99 * t) * np.exp(-t * 2.6)
+        + 0.20 * np.sin(2 * np.pi * 1046.5 * t) * np.exp(-t * 3.4)
+    )
+    attack = np.minimum(1.0, t / 0.015)
+    return chime * attack * 0.7
+
+
+STARTER_HORROR_SFX_NAMES = (
+    "go_cua",
+    "buoc_chan",
+    "go_bon_nhip",
+    "nhip_tim",
+    "boom_impact",
+    "stinger_giat",
+    "sub_drop",
+    "riser_cang",
+    "static_glitch",
+    "cua_keo_ket",
+    "khoa_cua_lach_cach",
+    "tieng_rac",
+    "tieng_tho",
+    "tieng_keo_le",
+    "tieng_cao_tuong",
+    "kim_loai_roi",
+    "den_tat_bup",
+    "nuoc_nho_giot",
+    "quat_tran_keu",
+    "chuong_dien_thoai_rung",
+    "may_nhip_tim_bip",
+    "gio_rit_khe_cua",
+    "sam_xa",
+    "dong_ho_tich_tac",
+)
 
 
 def ensure_starter_audio_pack(workspace_root: str | Path, overwrite: bool = False, sr: int = 48000) -> Dict[str, Path]:
-    """Tạo trọn bộ nhạc nền, ambience và SFX cơ bản nếu trong Drive chưa có file nào."""
+    """Tạo trọn bộ 35 file nhạc nền, ambience và 24 SFX kinh dị sạch bản quyền nếu chưa có."""
     assets = Path(workspace_root) / "assets"
     specs = {
+        # Nhạc nền (4 bản kinh dị + remake + audiobook)
         "music/horror/starter_dark_drone.wav": lambda: _synth_dark_drone(sr),
         "music/horror/starter_heavy_horror_drone.wav": lambda: _synth_heavy_horror_drone(sr),
+        "music/horror/starter_horror_tension_pulse.wav": lambda: _synth_horror_tension_pulse(sr),
+        "music/horror/starter_horror_ghost_piano.wav": lambda: _synth_horror_ghost_piano(sr),
         "music/remake/starter_remake_bg.wav": lambda: _synth_warm_pad(sr, 60.0, (146.83, 174.61, 220.0, 261.63)),
         "music/audiobook/starter_night_pad.wav": lambda: _synth_warm_pad(sr, 60.0, (130.81, 164.81, 196.0, 246.94)),
+        # Ambience (4 bối cảnh đêm)
         "ambience/mua_dem.wav": lambda: _synth_rain(sr),
         "ambience/den_re.wav": lambda: _synth_fluorescent_hum(sr),
         "ambience/gio_dem.wav": lambda: _synth_night_wind(sr),
+        "ambience/phong_kin_am.wav": lambda: _synth_cold_room_tone(sr),
+        # 24 SFX Kinh dị đa bối cảnh
         "sfx/go_cua.wav": lambda: _synth_door_knock(sr),
         "sfx/buoc_chan.wav": lambda: _synth_footsteps(sr),
+        "sfx/go_bon_nhip.wav": lambda: _synth_four_beat_taps(sr),
         "sfx/nhip_tim.wav": lambda: _synth_heartbeat(sr),
         "sfx/boom_impact.wav": lambda: _synth_boom_impact(sr),
+        "sfx/stinger_giat.wav": lambda: _synth_stinger_screech(sr),
+        "sfx/sub_drop.wav": lambda: _synth_sub_drop(sr),
+        "sfx/riser_cang.wav": lambda: _synth_riser_tension(sr),
         "sfx/static_glitch.wav": lambda: _synth_static_glitch(sr),
         "sfx/cua_keo_ket.wav": lambda: _synth_door_creak(sr),
-        "sfx/riser_cang.wav": lambda: _synth_riser_tension(sr),
+        "sfx/khoa_cua_lach_cach.wav": lambda: _synth_lock_rattle(sr),
         "sfx/tieng_rac.wav": lambda: _synth_wall_crack(sr),
         "sfx/tieng_tho.wav": lambda: _synth_cold_breath(sr),
+        "sfx/tieng_keo_le.wav": lambda: _synth_dragging(sr),
+        "sfx/tieng_cao_tuong.wav": lambda: _synth_wall_scratch(sr),
         "sfx/kim_loai_roi.wav": lambda: _synth_metal_drop(sr),
+        "sfx/den_tat_bup.wav": lambda: _synth_light_switch_pop(sr),
+        "sfx/nuoc_nho_giot.wav": lambda: _synth_water_drip(sr),
+        "sfx/quat_tran_keu.wav": lambda: _synth_ceiling_fan_creak(sr),
+        "sfx/chuong_dien_thoai_rung.wav": lambda: _synth_phone_vibrate(sr),
+        "sfx/may_nhip_tim_bip.wav": lambda: _synth_hospital_monitor(sr),
+        "sfx/gio_rit_khe_cua.wav": lambda: _synth_wind_howl_crack(sr),
+        "sfx/sam_xa.wav": lambda: _synth_distant_thunder(sr),
+        "sfx/dong_ho_tich_tac.wav": lambda: _synth_midnight_clock(sr),
+        # Audiobook chime
         "sfx/chuyen_chuong.wav": lambda: _synth_chapter_chime(sr),
     }
 
@@ -317,7 +664,7 @@ def ensure_starter_audio_pack(workspace_root: str | Path, overwrite: bool = Fals
     if created:
         print(f"[AUDIO PACK] Đã tự tổng hợp {created} file âm thanh sạch bản quyền trong {assets}")
     else:
-        print(f"[AUDIO PACK] Kho âm thanh khởi động đã sẵn sàng tại {assets}")
+        print(f"[AUDIO PACK] Kho âm thanh khởi động ({len(specs)} file) đã sẵn sàng tại {assets}")
     return result
 
 

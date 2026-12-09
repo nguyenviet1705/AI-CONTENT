@@ -166,7 +166,8 @@ Từ kịch bản ĐÃ ĐƯỢC DUYỆT bên dưới, hãy:
    - Đầu mỗi cảnh: [SCENE: 01 | mô tả cảnh POV bằng tiếng Anh, phong cách tối điện ảnh VN, no close-up faces, 16:9]
    - Khoảng lặng hồi hộp: [NGHỈ 1.2s] hoặc [NGHỈ 2.0s]
    - Tắt nhạc đột ngột trước cú ngoặt (dùng 2-3 lần đắt giá nhất): [NHẠC TẮT 1.5s]
-   - Tiếng động (dùng các tên có sẵn: go_cua, buoc_chan, nhip_tim, boom_impact, static_glitch, cua_keo_ket, riser_cang, tieng_rac, tieng_tho, kim_loai_roi — hoặc tên file SFX riêng đặt trong thư mục sfx/ của tập): [SFX: go_cua]
+   - Tiếng động (24 tiếng có sẵn: go_cua, buoc_chan, go_bon_nhip, nhip_tim, boom_impact, stinger_giat, sub_drop, riser_cang, static_glitch, cua_keo_ket, khoa_cua_lach_cach, tieng_rac, tieng_tho, tieng_keo_le, tieng_cao_tuong, kim_loai_roi, den_tat_bup, nuoc_nho_giot, quat_tran_keu, chuong_dien_thoai_rung, may_nhip_tim_bip, gio_rit_khe_cua, sam_xa, dong_ho_tich_tac): [SFX: go_cua]
+   - Nếu cần tiếng động ĐỘC NHẤT riêng cho tập này chưa có trong 24 tiếng trên, ghi kèm mô tả tiếng Anh để AI AudioLDM trên Colab tự tạo: [SFX: ten_khong_dau | mô tả âm thanh ngắn bằng tiếng Anh]
    - Nếu có đoạn băng ghi âm/điện thoại: [VOICE: radio] ...; nếu có lời thì thầm lạnh sát tai: [VOICE: whisper] ... rồi trả về [VOICE: narrator]
 
 Chỉ trả về bản kịch bản sạch hoàn chỉnh trong 1 khối markdown để tôi lưu thẳng thành file `final_script.md`.
