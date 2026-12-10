@@ -10,6 +10,8 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import threading
+import time
 from typing import Any, Dict, Iterator, Optional
 import uuid
 
@@ -121,7 +123,7 @@ def check_hardware() -> Dict[str, object]:
     except Exception:
         pass
 
-    info["nvenc"] = detect_nvenc()
+    info["nvenc"] = detect_nvenc(verbose=bool(info["cuda"]))
     print(
         f"[HW] GPU: {info['gpu_name']} ({info['vram_gb']} GB VRAM) | "
         f"NVENC: {'OK' if info['nvenc'] else 'Fallback libx264'} | "
@@ -130,27 +132,142 @@ def check_hardware() -> Dict[str, object]:
     return info
 
 
-def detect_nvenc() -> bool:
-    """Kiểm tra FFmpeg có dùng được h264_nvenc trên GPU hiện tại hay không."""
+_NVENC_PRESET: Optional[str] = None
+
+
+def detect_nvenc(verbose: bool = False) -> bool:
+    """Kiểm tra FFmpeg có dùng được h264_nvenc trên GPU hiện tại hay không.
+
+    Dùng kích thước 256x256 (bắt buộc >=145px trên kiến trúc Turing như Tesla T4;
+    64x64 cũ luôn bị T4 từ chối NV_ENC_ERR_INVALID_PARAM khiến rơi về CPU libx264).
+    """
+    global _NVENC_PRESET
     if not shutil.which("ffmpeg"):
         return False
-    try:
-        cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
-            "-c:v", "h264_nvenc", "-f", "null", "-",
-        ]
-        res = subprocess.run(cmd, capture_output=True, timeout=15)
-        return res.returncode == 0
-    except Exception:
-        return False
+    last_err = ""
+    for preset in ("p4", "fast"):
+        try:
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
+                "-c:v", "h264_nvenc", "-preset", preset, "-pix_fmt", "yuv420p",
+                "-f", "null", "-",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+            if res.returncode == 0:
+                _NVENC_PRESET = preset
+                return True
+            err_lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip()]
+            if err_lines:
+                last_err = err_lines[-1]
+        except Exception as exc:
+            last_err = str(exc)
+    if verbose and last_err:
+        print(f"[HW] ℹ️ Chưa bật được GPU NVENC ({last_err}) -> dùng CPU libx264.")
+    return False
 
 
 def get_video_encoder_args(prefer_nvenc: bool = True, crf: int = 20) -> list[str]:
     """Trả về tham số encoder tối ưu tốc độ trên Colab T4 (tự fallback CPU nếu cần)."""
     if prefer_nvenc and detect_nvenc():
-        return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-pix_fmt", "yuv420p"]
+        preset = _NVENC_PRESET or "p4"
+        return ["-c:v", "h264_nvenc", "-preset", preset, "-rc", "vbr", "-cq", str(crf), "-pix_fmt", "yuv420p"]
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p"]
+
+
+def _fmt_mmss(sec: float) -> str:
+    s = max(0, int(round(sec)))
+    h, rem = divmod(s, 3600)
+    m, ss = divmod(rem, 60)
+    return f"{h:d}:{m:02d}:{ss:02d}" if h > 0 else f"{m:02d}:{ss:02d}"
+
+
+def run_ffmpeg_with_progress(
+    cmd: list[str],
+    total_dur_sec: float,
+    desc: str = "FFmpeg",
+    interval_sec: float = 8.0,
+    timeout_sec: Optional[float] = None,
+) -> None:
+    """Chạy FFmpeg có in tiến trình %, tốc độ (speed) và thời gian còn lại theo chu kỳ."""
+    run_cmd = list(cmd)
+    if run_cmd and "-progress" not in run_cmd:
+        run_cmd = [run_cmd[0], "-progress", "pipe:1", "-nostats", *run_cmd[1:]]
+
+    proc = subprocess.Popen(
+        run_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    stderr_lines: list[str] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        for line in proc.stderr:
+            stderr_lines.append(line.rstrip("\r\n"))
+
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_err.start()
+
+    start_wall = time.monotonic()
+    last_print = start_wall
+    cur_sec = 0.0
+    saw_us = False
+    speed_str = ""
+    total_s = max(0.1, float(total_dur_sec or 0.0))
+
+    try:
+        if proc.stdout is not None:
+            for raw in proc.stdout:
+                line = raw.strip()
+                if line.startswith("out_time_us="):
+                    val = line.split("=", 1)[1].strip()
+                    if val.isdigit():
+                        cur_sec = int(val) / 1_000_000.0
+                        saw_us = True
+                elif line.startswith("out_time_ms=") and not saw_us:
+                    val = line.split("=", 1)[1].strip()
+                    if val.isdigit():
+                        cur_sec = int(val) / 1_000_000.0
+                elif line.startswith("speed="):
+                    speed_str = line.split("=", 1)[1].strip()
+                elif line == "progress=continue":
+                    now = time.monotonic()
+                    if timeout_sec is not None and (now - start_wall) > timeout_sec:
+                        proc.kill()
+                        raise FFmpegExecutionError(desc, -1, f"Quá thời gian cho phép ({timeout_sec}s)", cmd=run_cmd)
+                    if (now - last_print) >= max(1.0, float(interval_sec)):
+                        pct = min(99.9, (cur_sec / total_s) * 100.0)
+                        eta_txt = ""
+                        try:
+                            spd_val = float(speed_str.rstrip("x"))
+                            if spd_val > 0.01 and cur_sec < total_s:
+                                eta_txt = f" | còn ~{_fmt_mmss((total_s - cur_sec) / spd_val)}"
+                        except Exception:
+                            pass
+                        spd_lbl = speed_str if speed_str and speed_str != "N/A" else "..."
+                        print(
+                            f"[RENDER] ⏳ {desc}: {pct:5.1f}% ({_fmt_mmss(cur_sec)} / {_fmt_mmss(total_s)}) "
+                            f"| tốc độ {spd_lbl}{eta_txt}",
+                            flush=True,
+                        )
+                        last_print = now
+        ret = proc.wait(timeout=max(5.0, (timeout_sec - (time.monotonic() - start_wall))) if timeout_sec else None)
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        t_err.join(timeout=2.0)
+        raise FFmpegExecutionError(desc, -1, f"Quá thời gian cho phép ({timeout_sec}s)", cmd=run_cmd) from exc
+    finally:
+        t_err.join(timeout=5.0)
+
+    if ret != 0:
+        tail = "\n".join(stderr_lines[-30:])
+        raise FFmpegExecutionError(desc, ret, tail, cmd=run_cmd)
 
 
 def run_ffmpeg(cmd: list[str], desc: str = "FFmpeg", timeout_sec: Optional[float] = None) -> None:

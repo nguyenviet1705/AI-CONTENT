@@ -1055,3 +1055,37 @@ def test_demucs_low_ram_chunking_flags_and_sigkill_fallback_to_low_original(tmp_
     assert mode_fb == "low_original"
     assert bed_fb == out_fallback and out_fallback.exists()
     assert abs(probe_duration(out_fallback, strict=True) - 3.2) < 0.35
+
+
+def test_nvenc_probe_uses_turing_safe_256x256_and_progress_ffmpeg_works(tmp_path: Path, capsys):
+    import pytest
+    from studio_core import colab_env
+
+    probed_cmds = []
+
+    def fake_nvenc_ok(cmd, *args, **kwargs):
+        probed_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with patch.object(colab_env.shutil, "which", return_value="ffmpeg"), \
+            patch.object(colab_env.subprocess, "run", side_effect=fake_nvenc_ok):
+        assert colab_env.detect_nvenc() is True
+    assert probed_cmds and any("256x256" in tok for tok in probed_cmds[0])
+    assert not any("64x64" in tok for tok in probed_cmds[0])
+
+    # Real FFmpeg progress run + error propagation check
+    out_wav = tmp_path / "prog.wav"
+    colab_env.run_ffmpeg_with_progress(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2", str(out_wav)],
+        total_dur_sec=1.2,
+        desc="TestProgress",
+        interval_sec=0.0,
+    )
+    assert out_wav.exists() and out_wav.stat().st_size > 1000
+
+    with pytest.raises(colab_env.FFmpegExecutionError):
+        colab_env.run_ffmpeg_with_progress(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(tmp_path / "missing.mp4"), str(tmp_path / "x.mp4")],
+            total_dur_sec=1.0,
+            desc="FailProgress",
+        )

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 import textwrap
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .colab_env import (
+    FFmpegExecutionError,
     attempt_temp_dir,
     find_font,
     get_video_encoder_args,
     probe_duration,
+    probe_media,
     run_ffmpeg,
+    run_ffmpeg_with_progress,
     staged_output,
 )
 from .script_parser import fmt_yt_time
@@ -349,7 +354,8 @@ def _build_hardsub_blur_stage(
     return (
         f"{in_label}split=2[hs_base][hs_strip];"
         f"[hs_strip]crop=iw:max(8\\,trunc(ih*{r:.4f}/2)*2):0:max(0\\,trunc(ih*{y_frac:.4f}/2)*2),"
-        f"gblur=sigma=14,eq=brightness=-0.08[hs_blurred];"
+        f"boxblur=lr='min(16,max(1,min(w,h)/2-1))':lp=2:cr='min(8,max(1,min(cw,ch)/2-1))':cp=2,"
+        f"eq=brightness=-0.08[hs_blurred];"
         f"[hs_base][hs_blurred]overlay=0:max(0\\,trunc(H*{y_frac:.4f}/2)*2){out_label}"
     )
 
@@ -493,9 +499,31 @@ def render_remake_mode_a_video(
         vmap = cur_label
 
     audio_dur = probe_duration(mixed_audio_wav, strict=True)
-    with staged_output(out_mp4, kind="mp4", expect_video=True, expect_audio=True) as staged_mp4:
-        cmd = [
+    is_nvenc = "h264_nvenc" in enc_args
+    enc_label = "GPU h264_nvenc" if is_nvenc else "CPU libx264"
+    hw_decode_args: List[str] = []
+    if is_nvenc:
+        try:
+            src_info = probe_media(source_video, strict=False)
+            vcodec = next(
+                (str(st.get("codec_name", "")).lower() for st in (src_info.get("streams") or []) if st.get("codec_type") == "video"),
+                "",
+            )
+            if vcodec in {"h264", "hevc"}:
+                hw_decode_args = ["-hwaccel", "cuda"]
+        except Exception:
+            hw_decode_args = []
+
+    print(
+        f"[VIDEO] 🎬 Bắt đầu render Remake ({aspect}, {audio_dur / 60:.1f} phút) | "
+        f"Encoder: {enc_label}{' + CUDA decode' if hw_decode_args else ''}...",
+        flush=True,
+    )
+
+    def _build_remake_cmd(target_mp4: Path, decode_prefix: List[str]) -> List[str]:
+        return [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            *decode_prefix,
             "-i", str(source_video),
             "-i", str(mixed_audio_wav),
             "-filter_complex", ";".join(fc_parts),
@@ -504,9 +532,29 @@ def render_remake_mode_a_video(
             *enc_args,
             "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart",
-            str(staged_mp4),
+            str(target_mp4),
         ]
-        run_ffmpeg(cmd, "RemakeModeARender")
+
+    # Render trên ổ SSD cục bộ (/tmp) để -movflags +faststart chạy trong 1-2 giây rồi chép 1 lần lên Drive
+    with attempt_temp_dir(Path(tempfile.gettempdir()), prefix="remake_render") as local_tmp:
+        local_mp4 = local_tmp / "remake_out.mp4"
+        try:
+            run_ffmpeg_with_progress(
+                _build_remake_cmd(local_mp4, hw_decode_args),
+                total_dur_sec=audio_dur,
+                desc="RemakeModeARender",
+            )
+        except FFmpegExecutionError:
+            if not hw_decode_args:
+                raise
+            print("[VIDEO] ⚠️ GPU decode gặp định dạng lạ -> tự chuyển sang giải mã CPU + nén GPU NVENC...", flush=True)
+            run_ffmpeg_with_progress(
+                _build_remake_cmd(local_mp4, []),
+                total_dur_sec=audio_dur,
+                desc="RemakeModeARender",
+            )
+        with staged_output(out_mp4, kind="mp4", expect_video=True, expect_audio=True) as staged_mp4:
+            shutil.copy2(local_mp4, staged_mp4)
 
     print(f"[VIDEO] ✓ Đã xuất video Remake Chế độ A ({aspect}) -> {out_mp4}")
     return out_mp4
@@ -575,7 +623,11 @@ def render_audiobook_video(
     if draw_texts:
         bg_chain += "," + ",".join(draw_texts)
 
-    with staged_output(out_mp4, kind="mp4", expect_video=True, expect_audio=True) as staged_mp4:
+    enc_label = "GPU h264_nvenc" if "h264_nvenc" in enc_args else "CPU libx264"
+    print(f"[VIDEO] 🎬 Bắt đầu render Audiobook ({dur / 60:.1f} phút, {template}) | Encoder: {enc_label}...", flush=True)
+
+    with attempt_temp_dir(Path(tempfile.gettempdir()), prefix="audiobook_render") as local_tmp:
+        local_mp4 = local_tmp / "audiobook_out.mp4"
         if template == "A_still":
             cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -586,7 +638,7 @@ def render_audiobook_video(
                 *enc_args, "-r", "1",
                 "-c:a", "aac", "-b:a", "160k",
                 "-shortest", "-movflags", "+faststart",
-                str(staged_mp4),
+                str(local_mp4),
             ]
         else:
             fc = (
@@ -604,9 +656,11 @@ def render_audiobook_video(
                 *enc_args,
                 "-c:a", "aac", "-b:a", "160k",
                 "-movflags", "+faststart",
-                str(staged_mp4),
+                str(local_mp4),
             ]
-        run_ffmpeg(cmd, "AudiobookRender")
+        run_ffmpeg_with_progress(cmd, total_dur_sec=dur, desc="AudiobookRender")
+        with staged_output(out_mp4, kind="mp4", expect_video=True, expect_audio=True) as staged_mp4:
+            shutil.copy2(local_mp4, staged_mp4)
 
     print(f"[VIDEO] ✓ Đã xuất video Audiobook ({dur/60:.1f} phút) -> {out_mp4}")
     return out_mp4
