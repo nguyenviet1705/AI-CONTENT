@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .colab_env import attempt_temp_dir, probe_duration, run_ffmpeg, staged_output
+from .colab_env import attempt_temp_dir, free_vram, probe_duration, probe_media, run_ffmpeg, staged_output
 
 
 _AMIX_HAS_NORMALIZE: Optional[bool] = None
@@ -202,23 +205,113 @@ def mix_horror_4track(
     return out_wav
 
 
+def extract_original_audio_bed(
+    source_video: Path,
+    out_wav: Path,
+    mode: str = "demucs_sfx_bed",
+    has_cuda: bool = False,
+) -> Tuple[Optional[Path], str]:
+    """Tách lớp âm thanh nền/SFX từ video nguồn theo 3 chế độ: demucs_sfx_bed | low_original | clean_only.
+
+    Trả về (path_wav_hoặc_None, chế_độ_thực_tế_đã_chạy).
+    """
+    eff_mode = str(mode or "clean_only").strip().lower()
+    if eff_mode == "clean_only":
+        return None, "clean_only"
+
+    source_video = Path(source_video)
+    out_wav = Path(out_wav)
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+
+    # Kiểm tra video nguồn có audio stream không
+    try:
+        info = probe_media(source_video, strict=False)
+        streams = info.get("streams") or []
+        has_audio = any(st.get("codec_type") == "audio" for st in streams)
+        if streams and not has_audio:
+            print("[MIX] Video nguồn không có âm thanh -> tự chuyển sang chế độ nhạc sạch (clean_only).")
+            return None, "clean_only"
+    except Exception:
+        pass
+
+    if eff_mode == "demucs_sfx_bed":
+        demucs_bin = shutil.which("demucs")
+        if demucs_bin is None and os.path.exists("/content"):
+            print("[MIX] Đang tự cài Demucs 1 lần để tách sạch tiếng nói Trung & giữ SFX hiện trường...")
+            try:
+                subprocess.run([sys.executable, "-m", "pip", "install", "-q", "demucs"], check=True)
+                demucs_bin = shutil.which("demucs")
+            except Exception as exc:
+                print(f"[MIX] ⚠️ Không thể cài Demucs tự động ({exc}) -> chuyển sang giảm nhỏ âm gốc (low_original).")
+                demucs_bin = None
+
+        if demucs_bin is None:
+            print("[MIX] ⚠️ Chưa có Demucs trong môi trường hiện tại -> tự chuyển sang chế độ giữ âm gốc nhỏ (low_original).")
+            eff_mode = "low_original"
+        else:
+            with attempt_temp_dir(out_wav.parent, prefix="demucs_bed") as tmp_dir:
+                raw_stereo = tmp_dir / "src_48k_stereo.wav"
+                run_ffmpeg([
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(source_video), "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                    str(raw_stereo),
+                ], "ExtractOrigStereo")
+                demucs_out = tmp_dir / "stems"
+                device_arg = "cuda" if has_cuda else "cpu"
+                print(f"[MIX] 🎛️ Đang chạy Demucs ({device_arg}) xóa 100% tiếng nói Trung, giữ lại SFX & không khí phim gốc...")
+                subprocess.run(
+                    [
+                        demucs_bin, "--two-stems=vocals", "-n", "htdemucs",
+                        "-d", device_arg, "-o", str(demucs_out), str(raw_stereo),
+                    ],
+                    check=True,
+                )
+                free_vram("DemucsBed")
+                no_vocs = list(demucs_out.rglob("no_vocals.wav"))
+                if not no_vocs:
+                    raise FileNotFoundError(f"Demucs không xuất được no_vocals.wav trong {demucs_out}")
+                with staged_output(out_wav, kind="wav", use_ffprobe=False) as staged_wav:
+                    run_ffmpeg([
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", str(no_vocs[0]), "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                        str(staged_wav),
+                    ], "NormalizeNoVocals")
+            print(f"[MIX] ✓ Đã tách xong lớp SFX/nền phim không còn giọng Trung -> {out_wav.name}")
+            return out_wav, "demucs_sfx_bed"
+
+    # Chế độ low_original: trích âm gốc nguyên bản (sẽ hạ nhỏ + auto-ducking sâu khi giọng Việt đọc)
+    with staged_output(out_wav, kind="wav", use_ffprobe=False) as staged_wav:
+        run_ffmpeg([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(source_video), "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+            str(staged_wav),
+        ], "ExtractLowOriginal")
+    return out_wav, "low_original"
+
+
 def mix_remake_mode_a(
     voice_wav: Path,
     clean_music_path: Optional[Path],
     out_wav: Path,
     voice_lufs: float = -14.0,
     music_db: float = -22.0,
+    original_audio_path: Optional[Path] = None,
+    original_audio_db: float = -18.0,
+    original_duck_ratio: float = 6.5,
+    filter_original_band: bool = False,
 ) -> Path:
-    """Trộn âm thanh Chế độ A: Voice -14 LUFS + Nhạc nền thay thế tự Auto-Ducking (commit nguyên tử)."""
+    """Trộn âm thanh Remake (Voice -14 LUFS + tùy chọn lớp SFX/âm gốc Auto-Ducking + Nhạc nền sạch Auto-Ducking)."""
     out_wav = Path(out_wav)
     out_wav.parent.mkdir(parents=True, exist_ok=True)
+    has_music = bool(clean_music_path and Path(clean_music_path).exists())
+    has_orig = bool(original_audio_path and Path(original_audio_path).exists())
 
     with attempt_temp_dir(out_wav.parent, prefix="mix_remake") as tmp_dir:
         mastered_voice = tmp_dir / "remake_voice.wav"
         master_voice_track(voice_wav, mastered_voice, target_lufs=voice_lufs, hpf_hz=85)
         total_dur = probe_duration(mastered_voice, strict=True)
 
-        if not clean_music_path or not clean_music_path.exists():
+        if not has_music and not has_orig:
             with staged_output(out_wav, kind="wav") as staged_wav:
                 run_ffmpeg(
                     ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(mastered_voice), "-c:a", "pcm_s16le", str(staged_wav)],
@@ -228,27 +321,65 @@ def mix_remake_mode_a(
 
         norm_flag = _amix_normalize_flag()
         fade_out_t = max(0.5, total_dur - 1.5)
-        fc = (
-            f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[v_mix][v_sc];"
-            f"[1:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
-            f"aformat=sample_rates=48000:channel_layouts=stereo,"
-            f"volume={music_db}dB,afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_t:.3f}:d=1.5[m_raw];"
-            f"[m_raw][v_sc]sidechaincompress=threshold=0.03:ratio=5:attack=40:release=450[m_duck];"
-            f"[v_mix][m_duck]amix=inputs=2:duration=first:dropout_transition=0{norm_flag},"
+        cmd: List[str] = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(mastered_voice)]
+        n_sc = (1 if has_music else 0) + (1 if has_orig else 0)
+        sc_labels = [f"[v_sc{k}]" for k in range(n_sc)]
+        fc_parts: List[str] = [
+            f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit={1 + n_sc}[v_mix]{''.join(sc_labels)}"
+        ]
+        mix_labels: List[str] = ["[v_mix]"]
+        in_idx = 1
+        sc_idx = 0
+
+        if has_orig:
+            cmd += ["-i", str(original_audio_path)]
+            band_fx = "highpass=f=150,lowpass=f=7500," if filter_original_band else ""
+            fc_parts.append(
+                f"[{in_idx}:a]apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"{band_fx}volume={float(original_audio_db)}dB,"
+                f"afade=t=in:st=0:d=0.6,afade=t=out:st={fade_out_t:.3f}:d=1.2[orig_raw]"
+            )
+            fc_parts.append(
+                f"[orig_raw]{sc_labels[sc_idx]}sidechaincompress=threshold=0.025:ratio={float(original_duck_ratio):.1f}:attack=25:release=320[orig_duck]"
+            )
+            mix_labels.append("[orig_duck]")
+            in_idx += 1
+            sc_idx += 1
+
+        if has_music:
+            cmd += ["-stream_loop", "-1", "-i", str(clean_music_path)]
+            fc_parts.append(
+                f"[{in_idx}:a]atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"aformat=sample_rates=48000:channel_layouts=stereo,"
+                f"volume={float(music_db)}dB,afade=t=in:st=0:d=1.0,afade=t=out:st={fade_out_t:.3f}:d=1.5[m_raw]"
+            )
+            fc_parts.append(
+                f"[m_raw]{sc_labels[sc_idx]}sidechaincompress=threshold=0.03:ratio=5:attack=40:release=450[m_duck]"
+            )
+            mix_labels.append("[m_duck]")
+            in_idx += 1
+            sc_idx += 1
+
+        fc_parts.append(
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=0{norm_flag},"
             f"alimiter=limit=0.94[out]"
         )
+
         with staged_output(out_wav, kind="wav") as staged_wav:
-            cmd = [
-                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(mastered_voice),
-                "-stream_loop", "-1", "-i", str(clean_music_path),
-                "-filter_complex", fc,
+            cmd_run = cmd + [
+                "-filter_complex", ";".join(fc_parts),
                 "-map", "[out]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
                 str(staged_wav),
             ]
-            run_ffmpeg(cmd, "RemakeModeAMix")
+            run_ffmpeg(cmd_run, "RemakeModeAMix")
 
-    print(f"[MIX] ✓ Đã trộn âm thanh Chế độ A (Auto-Ducking) -> {out_wav.name}")
+    beds = []
+    if has_orig:
+        beds.append(f"SFX/Âm gốc {original_audio_db:+.0f}dB")
+    if has_music:
+        beds.append(f"Nhạc sạch {music_db:+.0f}dB")
+    print(f"[MIX] ✓ Đã trộn âm thanh Remake (Auto-Ducking: {', '.join(beds)}) -> {out_wav.name}")
     return out_wav
 
 

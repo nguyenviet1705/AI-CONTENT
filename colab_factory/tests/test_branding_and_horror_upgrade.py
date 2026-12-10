@@ -198,8 +198,14 @@ def test_starter_audio_pack_generates_all_35_valid_audible_wavs(tmp_path: Path):
     from studio_core.starter_audio import STARTER_HORROR_SFX_NAMES, ensure_starter_audio_pack
 
     pack = ensure_starter_audio_pack(tmp_path)
-    assert len(pack) == 35
+    assert len(pack) == 38
     assert len(STARTER_HORROR_SFX_NAMES) == 24
+    for rel in (
+        "music/remake/starter_remake_dramatic.wav",
+        "music/remake/starter_remake_chill.wav",
+        "music/remake/starter_remake_upbeat.wav",
+    ):
+        assert rel in pack and pack[rel].exists()
     for rel, wav_p in pack.items():
         assert wav_p.exists(), f"Missing {rel}"
         info = validate_media(wav_p, kind="wav")
@@ -512,3 +518,183 @@ def test_horror_parser_strips_markdown_and_linter_flags_ai_typos():
     assert "unknown_role" in joined
     assert "thiếu đuôi file" in joined
     assert "hơi dài" in joined
+
+
+def test_nb01_voice_calibration_single_full_prompt_and_overlap_parts(tmp_path: Path):
+    from studio_core.gpt_bridge import export_remake_translation_prompts, merge_micro_zh_segments
+    from studio_core.tts_vieneu import calibrate_voice_rate
+
+    ws = init_test_workspace(tmp_path)
+    CountingMockTTS.calls.clear()
+    eng = CountingMockTTS()
+    cal = calibrate_voice_rate(eng, "Hải Đăng", ws / "assets" / "voice_samples", tmp_path / "cal", base_speed=1.05)
+    assert cal["calibrated"] is True
+    assert 2.4 <= cal["syllables_per_sec"] <= 6.2
+    assert len(CountingMockTTS.calls) == 1
+
+    # Micro-segment merge keeps timing accurate while joining tiny fragments
+    micro = [
+        {"id": 1, "start": 0.0, "end": 0.4, "text": "对"},
+        {"id": 2, "start": 0.5, "end": 1.6, "text": "就是这样"},
+        {"id": 3, "start": 3.0, "end": 4.2, "text": "下一句"},
+    ]
+    merged = merge_micro_zh_segments(micro)
+    assert len(merged) == 2
+    assert merged[0]["start"] == 0.0 and merged[0]["end"] == 1.6 and "对" in merged[0]["text"]
+
+    # <= chunk_size -> 1 single PROMPT_DICH_FULL.txt with real calibrated Vietnamese word budget!
+    out1 = tmp_path / "job_short"
+    p_short = export_remake_translation_prompts(
+        merged, out1, chunk_size=100, syllables_per_sec=cal["syllables_per_sec"], voice_label="Hải Đăng", base_speed=1.05
+    )
+    assert len(p_short) == 1 and p_short[0].name == "PROMPT_DICH_FULL.txt"
+    txt_full = p_short[0].read_text(encoding="utf-8")
+    assert "TOÀN BỘ VIDEO" in txt_full and "đẹp " in txt_full and "từ Việt, tối đa" in txt_full
+    assert "Hải Đăng" in txt_full
+
+    # > chunk_size -> splits into parts WITH 3-line overlap context on Part 2!
+    many = [{"id": i + 1, "start": i * 2.0, "end": i * 2.0 + 1.5, "text": f"句子{i + 1}"} for i in range(45)]
+    out2 = tmp_path / "job_long"
+    p_long = export_remake_translation_prompts(many, out2, chunk_size=25, syllables_per_sec=4.0)
+    assert len(p_long) == 2
+    txt_p2 = p_long[1].read_text(encoding="utf-8")
+    assert "NGỮ CẢNH CUỐI PHẦN TRƯỚC" in txt_p2
+    assert "句子25" in txt_p2 and "句子24" in txt_p2 and "句子23" in txt_p2
+
+
+def test_nb01_smooth_dub_scheduler_eliminates_speed_jumps_and_flags_overflow():
+    from studio_core.tts_vieneu import plan_smooth_dub_schedule
+
+    segs = [
+        {"id": 1, "start": 0.0, "end": 2.0, "text": "Ngắn."},
+        {"id": 2, "start": 2.1, "end": 3.5, "text": "Câu này bị dịch rất dài vượt quá khung giây."},
+        {"id": 3, "start": 3.6, "end": 5.5, "text": "Ngắn lại."},
+        {"id": 4, "start": 5.6, "end": 7.0, "text": "Hơi dài một chút thôi."},
+    ]
+    raw_durs = [0.8, 3.2, 0.9, 1.75]
+    base_spd = 1.04
+    max_ratio = 1.10
+    max_delta = 0.05
+
+    plan, warnings = plan_smooth_dub_schedule(
+        raw_durs, segs, src_dur=8.0, base_speed=base_spd, max_speedup_ratio=max_ratio, max_step_delta=max_delta
+    )
+    speeds = [p["speed"] for p in plan]
+    assert min(speeds) >= base_spd - 1e-6, f"Must NEVER slow down below base_speed: {speeds}"
+    assert max(speeds) <= base_spd * max_ratio + 1e-6, f"Exceeded tight speedup cap: {speeds}"
+    for k in range(1, len(speeds)):
+        assert abs(speeds[k] - speeds[k - 1]) <= max_delta + 1e-4, f"Jarring speed jump: {speeds}"
+    assert any("Câu #2" in w for w in warnings), f"Expected overflow QA warning for line #2, got {warnings}"
+
+
+def test_nb01_three_audio_mix_modes_including_demucs_sfx_bed_and_low_original(tmp_path: Path):
+    import shutil
+    from studio_core import audio_mixer
+
+    ws = init_test_workspace(tmp_path)
+    src_mp4 = make_test_mp4(tmp_path / "src.mp4", seconds=2.5, freq=520.0, with_audio=True)
+    voice_wav = make_tone_wav(tmp_path / "voice.wav", seconds=2.5, freq=260.0)
+    music_wav = make_tone_wav(tmp_path / "music.wav", seconds=2.5, freq=390.0)
+
+    # 1. clean_only -> no original bed
+    bed_clean, mode_clean = audio_mixer.extract_original_audio_bed(src_mp4, tmp_path / "bed_c.wav", mode="clean_only")
+    assert bed_clean is None and mode_clean == "clean_only"
+    out_clean = audio_mixer.mix_remake_mode_a(voice_wav, music_wav, tmp_path / "mix_clean.wav")
+
+    # 2. low_original -> real extracted audio bed mixed with auto-ducking
+    bed_low, mode_low = audio_mixer.extract_original_audio_bed(src_mp4, tmp_path / "bed_l.wav", mode="low_original")
+    assert bed_low is not None and bed_low.exists() and mode_low == "low_original"
+    out_low = audio_mixer.mix_remake_mode_a(
+        voice_wav, None, tmp_path / "mix_low.wav",
+        original_audio_path=bed_low, original_audio_db=-16.0, filter_original_band=True,
+    )
+    assert out_low.exists() and sha256_file(out_low) != sha256_file(out_clean)
+
+    # 3. demucs_sfx_bed (with mocked Demucs CLI creating no_vocals.wav)
+    real_run = subprocess.run
+
+    def fake_demucs_run(cmd, *args, **kwargs):
+        if cmd and "demucs" in str(cmd[0]).lower():
+            out_dir = Path(cmd[cmd.index("-o") + 1])
+            stem_dir = out_dir / "htdemucs" / "src_48k_stereo"
+            stem_dir.mkdir(parents=True, exist_ok=True)
+            make_tone_wav(stem_dir / "no_vocals.wav", seconds=2.5, freq=740.0, channels=2)
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, *args, **kwargs)
+
+    with patch.object(shutil, "which", return_value="fake_demucs"), patch.object(
+        subprocess, "run", side_effect=fake_demucs_run
+    ):
+        bed_demucs, mode_demucs = audio_mixer.extract_original_audio_bed(
+            src_mp4, tmp_path / "bed_d.wav", mode="demucs_sfx_bed", has_cuda=False
+        )
+    assert bed_demucs is not None and bed_demucs.exists() and mode_demucs == "demucs_sfx_bed"
+    out_demucs = audio_mixer.mix_remake_mode_a(
+        voice_wav, music_wav, tmp_path / "mix_demucs.wav",
+        original_audio_path=bed_demucs, original_audio_db=-16.0,
+    )
+    assert out_demucs.exists() and sha256_file(out_demucs) != sha256_file(out_clean)
+
+
+def test_nb01_hardsub_blur_bottom_actually_blurs_16x9_inside_9x16_plus_shorts_subs_and_hook(tmp_path: Path):
+    import numpy as np
+    from studio_core.video_renderer import render_remake_mode_a_video
+
+    ws = init_test_workspace(tmp_path)
+    # Create a 16:9 source image with sharp high-contrast vertical black/white stripes ONLY in the bottom 12% (simulating Chinese hardsubs!)
+    arr = np.full((720, 1280, 3), 45, dtype=np.uint8)
+    for x in range(100, 1180):
+        arr[635:710, x] = (255, 255, 255) if ((x // 4) % 2 == 0) else (0, 0, 0)
+    src_img = tmp_path / "src_16x9_hardsub.png"
+    Image.fromarray(arr).save(src_img)
+
+    src_mp4 = tmp_path / "src_16x9.mp4"
+    audio = make_tone_wav(tmp_path / "a.wav", seconds=2.0, channels=2)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-loop", "1", "-i", str(src_img), "-i", str(audio),
+            "-c:v", "libx264", "-t", "2.0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(src_mp4),
+        ],
+        check=True,
+    )
+
+    subs = [{"id": 1, "start": 0.1, "end": 1.9, "text": "Một hai ba bốn năm sáu bảy tám chín mười mười một mười hai"}]
+    out_none = tmp_path / "remake_no_blur.mp4"
+    out_blur = tmp_path / "remake_blur.mp4"
+
+    render_remake_mode_a_video(
+        src_mp4, audio, subs, out_none, ws,
+        aspect="9:16", hardsub_clean_mode="none", burn_subtitles=False, prefer_nvenc=False,
+    )
+    render_remake_mode_a_video(
+        src_mp4, audio, subs, out_blur, ws,
+        aspect="9:16", hardsub_clean_mode="blur_bottom", blur_height_ratio=0.16, blur_offset_ratio=0.0,
+        burn_subtitles=True, subtitle_style="shorts_bold", top_hook_title="KẾT CỤC KHÔNG AI NGỜ",
+        channel_watermark="PHIM GỌN", prefer_nvenc=False,
+    )
+    assert full_decode_ok(out_blur)[0]
+
+    # Verify ASS file chunked the 12-word line into multiple punchy Shorts chunks!
+    ass_txt = out_blur.with_suffix(".ass").read_text(encoding="utf-8")
+    dlg_lines = [ln for ln in ass_txt.splitlines() if ln.startswith("Dialogue:")]
+    assert len(dlg_lines) >= 2, f"Expected shorts_bold to chunk long sentence into >=2 cues, got {dlg_lines}"
+
+    # Extract frame at t=0.5s and inspect the EXACT bottom hardsub strip of the centered 16:9 foreground (y=1195..1255 in 1080x1920)
+    def _hardsub_zone_std(mp4_p: Path, png_p: Path) -> float:
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", "0.5", "-i", str(mp4_p), "-frames:v", "1", str(png_p)],
+            check=True,
+        )
+        with Image.open(png_p) as im:
+            assert im.size == (1080, 1920)
+            # Centered 16:9 scaled to 1080x608 sits at y=656..1264; its bottom 12% sits at y=1192..1256!
+            crop = np.asarray(im.crop((120, 1196, 960, 1252)).convert("L"), dtype=np.float32)
+            return float(np.std(crop))
+
+    std_unblurred = _hardsub_zone_std(out_none, tmp_path / "f_none.png")
+    std_blurred = _hardsub_zone_std(out_blur, tmp_path / "f_blur.png")
+    assert std_unblurred > 60.0, f"Expected high-contrast stripes in unblurred hardsub zone, got std={std_unblurred}"
+    assert std_blurred < std_unblurred * 0.35, (
+        f"blur_bottom failed to blur 16:9 hardsub inside 9:16! unblurred std={std_unblurred:.1f}, blurred std={std_blurred:.1f}"
+    )

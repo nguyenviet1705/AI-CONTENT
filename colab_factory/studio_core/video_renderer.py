@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import textwrap
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -31,6 +32,39 @@ def _fmt_ass_time(seconds: float) -> str:
     return f"{h:d}:{m:02d}:{s:02d}.{cs:02d}"
 
 
+def _chunk_sub_segment_for_shorts(seg: Dict[str, Any], max_words: int = 6) -> List[Dict[str, Any]]:
+    """Ngắt câu phụ đề dài thành các cụm ngắn 4-6 từ nổi bật chuẩn TikTok/Shorts/Reels khớp tỷ lệ thời gian."""
+    txt = str(seg.get("text", "")).replace("\n", " ").replace("{", "(").replace("}", ")").strip()
+    if not txt:
+        return []
+    words = txt.split()
+    st = float(seg["start"])
+    en = float(seg["end"])
+    if len(words) <= max_words or en <= st + 0.15:
+        return [{"start": st, "end": en, "text": txt}]
+
+    # Chia đều số từ để không còn 1 từ lẻ trơ trọi ở cụm cuối
+    num_chunks = (len(words) + max_words - 1) // max_words
+    base_n, rem = divmod(len(words), num_chunks)
+    groups: List[str] = []
+    idx = 0
+    for g in range(num_chunks):
+        take = base_n + (1 if g < rem else 0)
+        groups.append(" ".join(words[idx : idx + take]))
+        idx += take
+
+    total_chars = sum(max(1, len(g)) for g in groups)
+    dur = en - st
+    cur = st
+    out: List[Dict[str, Any]] = []
+    for gi, g in enumerate(groups):
+        part_dur = dur * (max(1, len(g)) / total_chars)
+        g_end = en if gi == len(groups) - 1 else min(en, cur + part_dur)
+        out.append({"start": cur, "end": g_end, "text": g})
+        cur = g_end
+    return out
+
+
 def build_ass_subtitles(
     segments: List[Dict[str, Any]],
     out_ass: Path,
@@ -40,13 +74,32 @@ def build_ass_subtitles(
     font_size: int = 58,
     margin_v: int = 240,
     box_bg: bool = True,
+    subtitle_style: str = "box_classic",  # 'shorts_bold' | 'box_classic'
 ) -> Path:
     """Tạo file phụ đề .ass đẹp, hỗ trợ dấu tiếng Việt sắc nét cho cả 9:16 và 16:9."""
     out_ass = Path(out_ass)
     out_ass.parent.mkdir(parents=True, exist_ok=True)
-    border_style = 4 if box_bg else 1
-    back_color = "&H90000000" if box_bg else "&H80000000"
-    outline = 3.5 if not box_bg else 2.0
+    style_code = str(subtitle_style or ("box_classic" if box_bg else "shorts_bold")).strip().lower()
+
+    if style_code == "shorts_bold":
+        # Chữ vàng sáng đậm viền đen dày không hộp, chia cụm ngắn 5-6 từ kiểu Shorts/TikTok/Reels
+        primary_col = "&H0026E0FF"  # Vàng hổ phách nổi bật trên mọi nền (BGR hex)
+        border_style = 1
+        back_color = "&H96000000"
+        outline = 5.0
+        shadow = 2.5
+        eff_font_size = int(round(font_size * 1.12))
+        render_segs: List[Dict[str, Any]] = []
+        for seg in segments:
+            render_segs.extend(_chunk_sub_segment_for_shorts(seg, max_words=6))
+    else:
+        primary_col = "&H00FFFFFF"
+        border_style = 4 if box_bg else 1
+        back_color = "&H90000000" if box_bg else "&H80000000"
+        outline = 2.0 if box_bg else 3.5
+        shadow = 2.0
+        eff_font_size = font_size
+        render_segs = segments
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -57,13 +110,13 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},{font_size},&H00FFFFFF,&H0000FFFF,&H00000000,{back_color},-1,0,0,0,100,100,0,0,{border_style},{outline},2,2,55,55,{margin_v},1
+Style: Default,{font_name},{eff_font_size},{primary_col},&H0000FFFF,&H00000000,{back_color},-1,0,0,0,100,100,0,0,{border_style},{outline},{shadow},2,55,55,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
-    for seg in segments:
+    for seg in render_segs:
         txt = str(seg.get("text", "")).replace("\n", " ").replace("{", "(").replace("}", ")").strip()
         if not txt:
             continue
@@ -98,6 +151,8 @@ def _build_channel_watermark_filter(
     fontsize: int = 28,
     opacity: float = 0.72,
     accent_hex: str = "0xFFFFFF",
+    margin_x: int = 34,
+    margin_y: int = 28,
 ) -> Optional[str]:
     """Tạo filter drawtext tinh tế hiển thị tên kênh ở góc video với font thương hiệu đẹp, không che nội dung."""
     wm = str(channel_watermark or "").strip()
@@ -111,7 +166,6 @@ def _build_channel_watermark_filter(
     if not safe_wm:
         return None
 
-    margin_x, margin_y = 34, 28
     pos = str(position or "top_right").strip().lower()
     if pos == "top_left":
         x_expr, y_expr = f"{margin_x}", f"{margin_y}"
@@ -282,6 +336,57 @@ def build_compilation_video(
 # 3. LUỒNG 1: DỰNG VIDEO REMAKE TRUNG QUỐC — CHẾ ĐỘ A (TRANSFORMATIVE REMAKE)
 # ==============================================================================
 
+def _build_hardsub_blur_stage(
+    in_label: str,
+    out_label: str,
+    blur_height_ratio: float,
+    blur_offset_ratio: float = 0.0,
+) -> str:
+    """Làm mờ dải phụ đề tiếng Trung trực tiếp trên khung hình video gốc (đúng cả khi ghép 16:9 vào khung 9:16)."""
+    r = max(0.06, min(0.35, float(blur_height_ratio)))
+    off = max(0.0, min(0.40, float(blur_offset_ratio)))
+    y_frac = max(0.0, min(1.0 - r, 1.0 - r - off))
+    return (
+        f"{in_label}split=2[hs_base][hs_strip];"
+        f"[hs_strip]crop=iw:max(8\\,trunc(ih*{r:.4f}/2)*2):0:max(0\\,trunc(ih*{y_frac:.4f}/2)*2),"
+        f"gblur=sigma=14,eq=brightness=-0.08[hs_blurred];"
+        f"[hs_base][hs_blurred]overlay=0:max(0\\,trunc(H*{y_frac:.4f}/2)*2){out_label}"
+    )
+
+
+def _build_top_hook_filters(
+    top_hook_title: str,
+    workspace_root: Path,
+    aspect: str,
+) -> List[str]:
+    """Vẽ dòng tiêu đề Hook 1–2 dòng nổi bật phía trên khung 9:16 (hoặc góc trên 16:9) nếu người dùng nhập."""
+    raw = str(top_hook_title or "").strip()
+    if not raw or raw.lower() == "none":
+        return []
+    font_path = find_font(workspace_root, bold=True)
+    if not font_path:
+        return []
+    fp = _escape_ffmpeg_path(font_path)
+    wrap_w = 20 if aspect == "9:16" else 34
+    lines = textwrap.wrap(raw.upper(), width=wrap_w)[:2]
+    fontsize = 56 if aspect == "9:16" else 42
+    line_step = 74 if aspect == "9:16" else 56
+    base_y = 220 if aspect == "9:16" else 46
+    out: List[str] = []
+    for i, ln in enumerate(lines):
+        safe = _escape_drawtext(ln)
+        if not safe:
+            continue
+        col = "0xFFE026" if i == len(lines) - 1 else "0xFFFFFF"
+        out.append(
+            f"drawtext=fontfile='{fp}':text='{safe}':"
+            f"fontcolor={col}:fontsize={fontsize}:x=(w-text_w)/2:y={base_y + i * line_step}:"
+            f"borderw=4:bordercolor=black@0.90:shadowcolor=black@0.85:shadowx=3:shadowy=3:"
+            f"box=1:boxcolor=0xA81414@0.82:boxborderw=14"
+        )
+    return out
+
+
 def render_remake_mode_a_video(
     source_video: Path,
     mixed_audio_wav: Path,
@@ -298,6 +403,9 @@ def render_remake_mode_a_video(
     watermark_font: str = "BeVietnamPro-Bold.ttf",
     watermark_position: str = "top_right",
     watermark_opacity: float = 0.68,
+    blur_offset_ratio: float = 0.0,
+    subtitle_style: str = "shorts_bold",
+    top_hook_title: str = "",
 ) -> Path:
     """Biến đổi video nguồn (Chế độ A) với staging & probe bảo toàn master cũ."""
     out_mp4 = Path(out_mp4)
@@ -308,7 +416,7 @@ def render_remake_mode_a_video(
 
     if aspect == "9:16":
         tw, th = 1080, 1920
-        sub_size, margin_v = 56, 260
+        sub_size, margin_v = 56, 300
     else:
         tw, th = 1920, 1080
         sub_size, margin_v = 52, 75
@@ -318,14 +426,16 @@ def render_remake_mode_a_video(
         build_ass_subtitles(
             sub_segments, ass_path,
             play_res_x=tw, play_res_y=th,
-            font_size=sub_size, margin_v=margin_v, box_bg=True,
+            font_size=sub_size, margin_v=margin_v,
+            box_bg=(subtitle_style != "shorts_bold"),
+            subtitle_style=subtitle_style,
         )
 
     fc_parts: List[str] = []
     prep_filters: List[str] = []
 
     if hardsub_clean_mode == "crop_zoom":
-        keep_h = max(0.75, 1.0 - blur_height_ratio)
+        keep_h = max(0.70, 1.0 - float(blur_height_ratio))
         prep_filters.append(f"crop=iw:ih*{keep_h:.3f}:0:0")
 
     if mirror_horizontal:
@@ -337,26 +447,26 @@ def render_remake_mode_a_video(
         fc_parts.append(
             f"[0:v]{','.join(prep_filters)},split=2[bg_src][fg_src];"
             f"[bg_src]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},boxblur=28:5,eq=brightness=-0.12[bg];"
-            f"[fg_src]scale={tw}:{th}:force_original_aspect_ratio=decrease[fg];"
-            f"[bg][fg]overlay=(W-w)/2:(H-h)/2[framed]"
+            f"[fg_src]scale={tw}:{th}:force_original_aspect_ratio=decrease[fg_scaled]"
         )
+        fg_label = "[fg_scaled]"
+        if hardsub_clean_mode == "blur_bottom":
+            # Sửa bug cũ: làm mờ dải sub TRỰC TIẾP trên video nguồn [fg_scaled] TRƯỚC khi đặt vào giữa khung 9:16!
+            fc_parts.append(_build_hardsub_blur_stage(fg_label, "[fg_clean]", blur_height_ratio, blur_offset_ratio))
+            fg_label = "[fg_clean]"
+        fc_parts.append(f"[bg]{fg_label}overlay=(W-w)/2:(H-h)/2[framed]")
+        cur_label = "[framed]"
     else:
         fc_parts.append(
             f"[0:v]{','.join(prep_filters)},scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}[framed]"
         )
-
-    cur_label = "[framed]"
-    if hardsub_clean_mode == "blur_bottom":
-        bh = int(th * blur_height_ratio)
-        by = th - bh
-        fc_parts.append(
-            f"{cur_label}split=2[base][strip];"
-            f"[strip]crop={tw}:{bh}:0:{by},boxblur=22:4,eq=brightness=-0.10[blurred];"
-            f"[base][blurred]overlay=0:{by}[cleaned]"
-        )
-        cur_label = "[cleaned]"
+        cur_label = "[framed]"
+        if hardsub_clean_mode == "blur_bottom":
+            fc_parts.append(_build_hardsub_blur_stage(cur_label, "[cleaned]", blur_height_ratio, blur_offset_ratio))
+            cur_label = "[cleaned]"
 
     post_filters: List[str] = []
+    post_filters.extend(_build_top_hook_filters(top_hook_title, workspace_root, aspect))
     wm_filter = _build_channel_watermark_filter(
         channel_watermark=channel_watermark,
         workspace_root=workspace_root,
@@ -365,6 +475,8 @@ def render_remake_mode_a_video(
         fontsize=30 if aspect == "9:16" else 28,
         opacity=watermark_opacity,
         accent_hex="0xFFFFFF",
+        margin_x=34,
+        margin_y=64 if aspect == "9:16" else 28,
     )
     if wm_filter:
         post_filters.append(wm_filter)

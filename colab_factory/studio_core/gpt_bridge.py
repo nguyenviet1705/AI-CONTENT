@@ -200,56 +200,172 @@ Chỉ trả về DUY NHẤT bản kịch bản sạch hoàn chỉnh trong 1 kh�
     return saved
 
 
+REMAKE_STYLE_GUIDES: Dict[str, str] = {
+    "review_cuon": (
+        "Phong cách REVIEW PHIM / KỂ CHUYỆN CUỐN HÚT: câu ngắn gọn, dứt khoát, mở hook gây tò mò, "
+        "nhịp kể nhanh gọn kiểu kênh review phim triệu view, dùng ngôn ngữ đời thường Việt Nam hiện đại."
+    ),
+    "hai_man": (
+        "Phong cách HÀI HƯỚC / MẶN MÒI: cách kể dí dỏm, châm biếm nhẹ nhàng, bắt trend tự nhiên "
+        "(không lạm dụng tiếng lóng thô tục), giữ nhịp punchline ngắn gọn dứt khoát."
+    ),
+    "ke_chuyen": (
+        "Phong cách KỂ CHUYỆN CẢM XÚC / ĐỜI SỐNG: văn phong mềm mại, giàu cảm xúc, gần gũi, "
+        "xưng hô tự nhiên, không kịch tính hóa quá mức."
+    ),
+    "kien_thuc": (
+        "Phong cách KIẾN THỨC / MẸO VẶT / PHÂN TÍCH: câu rõ ý, logic, súc tích, đi thẳng vào thông tin giá trị."
+    ),
+}
+
+
+def merge_micro_zh_segments(
+    segments_zh: List[Dict[str, Any]],
+    min_dur: float = 0.65,
+    max_gap: float = 0.18,
+    max_merged_dur: float = 4.8,
+) -> List[Dict[str, Any]]:
+    """Gộp các mảnh Whisper tiếng Trung quá vụn (<0.65s, cách nhau <0.18s) thành câu liền mạch dễ dịch mượt."""
+    if len(segments_zh) <= 1:
+        return list(segments_zh)
+    merged: List[Dict[str, Any]] = []
+    for seg in segments_zh:
+        s_t = float(seg["start"])
+        e_t = float(seg["end"])
+        txt = str(seg.get("text", "")).strip()
+        if not txt:
+            continue
+        if merged:
+            prev = merged[-1]
+            prev_dur = float(prev["end"]) - float(prev["start"])
+            cur_dur = e_t - s_t
+            gap = s_t - float(prev["end"])
+            combined_dur = e_t - float(prev["start"])
+            if (prev_dur < min_dur or cur_dur < min_dur) and gap <= max_gap and combined_dur <= max_merged_dur:
+                prev["end"] = round(e_t, 3)
+                prev["text"] = f"{prev['text']} {txt}".strip()
+                continue
+        merged.append({"id": len(merged) + 1, "start": round(s_t, 3), "end": round(e_t, 3), "text": txt})
+    return merged
+
+
 def export_remake_translation_prompts(
     segments_zh: List[Dict[str, Any]],
     out_dir: str | Path,
     mode: str = "A",
-    chunk_size: int = 45,
+    chunk_size: int = 100,
+    syllables_per_sec: float = 3.8,
+    overhead_sec: float = 0.16,
+    style: str = "review_cuon",
+    overlap_context_lines: int = 3,
+    voice_label: str = "",
+    base_speed: float = 1.0,
 ) -> List[Path]:
-    """Xuất các file prompt dịch Trung -> Việt (Chế độ A Remake sâu) gửi ChatGPT Web."""
+    """Xuất prompt dịch Trung -> Việt (Chế độ A) có đo tốc độ giọng thật + 1 file duy nhất nếu <= chunk_size."""
     pdir = Path(out_dir) / "prompts_for_gpt"
     pdir.mkdir(parents=True, exist_ok=True)
-    for stale_prompt in pdir.glob("PROMPT_DICH_PART_*.txt"):
+    for stale_prompt in list(pdir.glob("PROMPT_DICH_*.txt")):
         stale_prompt.unlink(missing_ok=True)
     paths: List[Path] = []
+    if not segments_zh:
+        return paths
 
+    syl_rate = max(2.4, min(6.2, float(syllables_per_sec)))
+    style_desc = REMAKE_STYLE_GUIDES.get(str(style or "review_cuon").strip().lower(), REMAKE_STYLE_GUIDES["review_cuon"])
     mode_instruction = (
-        "CHẾ ĐỘ A (Transformative Remake / Biên tập lại tự nhiên): Diễn đạt lại mạch lạc, cuốn hút như lời kể/review tiếng Việt nguyên bản, "
-        "thay đổi cách hành văn khỏi bản dịch sát từng chữ, thêm nhịp dẫn chuyện tự nhiên nhưng vẫn khớp hoàn toàn nội dung hình ảnh."
+        f"CHẾ ĐỘ A (Transformative Remake / Biên tập lại tự nhiên): Diễn đạt lại mạch lạc như lời kể tiếng Việt nguyên bản, "
+        f"KHÔNG dịch bám sát từng chữ tiếng Trung, giữ khớp hoàn toàn diễn biến hình ảnh.\n{style_desc}"
         if mode.upper() == "A"
-        else "Dịch sát nghĩa, tự nhiên, đúng xưng hô."
+        else f"Dịch sát nghĩa, tự nhiên, đúng xưng hô.\n{style_desc}"
     )
 
-    total_chunks = (len(segments_zh) + chunk_size - 1) // chunk_size
+    n = len(segments_zh)
+    eff_chunk = max(20, int(chunk_size))
+    total_chunks = (n + eff_chunk - 1) // eff_chunk
+    voice_note = f" (đã đo thực tế trên giọng '{voice_label}' tốc độ {base_speed:.2f}x ≈ {syl_rate:.2f} âm tiết/giây)" if voice_label else f" (tốc độ đọc chuẩn ≈ {syl_rate:.2f} âm tiết/giây)"
+
     for ci in range(total_chunks):
-        sub = segments_zh[ci * chunk_size : (ci + 1) * chunk_size]
+        start_idx = ci * eff_chunk
+        end_idx = min(n, (ci + 1) * eff_chunk)
+        sub = segments_zh[start_idx:end_idx]
+
+        # Nếu có từ 2 phần trở lên, nhúng 3 câu cuối của phần trước làm ngữ cảnh xưng hô (KHÔNG dịch lại)
+        context_block = ""
+        if ci > 0 and overlap_context_lines > 0:
+            prev_ctx = segments_zh[max(0, start_idx - overlap_context_lines) : start_idx]
+            ctx_lines = [f"  #{s['id']} [{fmt_srt_time(s['start'])}]: {s['text']}" for s in prev_ctx]
+            context_block = (
+                "--- NGỮ CẢNH CUỐI PHẦN TRƯỚC (CHỈ ĐỌC ĐỂ GIỮ ĐÚNG XƯNG HÔ & MẠCH CHUYỆN — KHÔNG DỊCH LẠI) ---\n"
+                + "\n".join(ctx_lines)
+                + "\n\n"
+            )
+
         srt_lines = []
-        for seg in sub:
-            dur = max(0.5, float(seg["end"]) - float(seg["start"]))
-            max_words = max(4, int(round(dur * 3.4)))  # ~3.4 âm tiết/giây tiếng Việt tự nhiên
+        for offset, seg in enumerate(sub):
+            g_idx = start_idx + offset
+            s_t = float(seg["start"])
+            e_t = float(seg["end"])
+            raw_dur = max(0.45, e_t - s_t)
+            # Tính khoảng trống thực tế tới câu sau (mượn tối đa +1.6s khoảng lặng tự nhiên để câu Việt mượt)
+            if g_idx + 1 < n:
+                gap_to_next = float(segments_zh[g_idx + 1]["start"]) - s_t - 0.10
+                avail_slot = max(raw_dur, min(raw_dur + 1.6, gap_to_next))
+            else:
+                avail_slot = raw_dur + 0.6
+            avail_slot = max(0.50, avail_slot)
+
+            # Trừ overhead khởi động (~0.16s) + biên an toàn để đọc ở tốc độ 1.0x KHÔNG cần tua nhanh giật cục
+            net_sec = max(0.32, avail_slot - float(overhead_sec))
+            max_words = max(3, int(round(net_sec * syl_rate * 0.94)))
+            ideal_low = max(2, int(round(max_words * 0.72)))
+            ideal_high = max(ideal_low, int(round(max_words * 0.90)))
             srt_lines.append(
                 f"{seg['id']}\n"
-                f"{fmt_srt_time(seg['start'])} --> {fmt_srt_time(seg['end'])}   (tối đa ~{max_words} từ)\n"
+                f"{fmt_srt_time(s_t)} --> {fmt_srt_time(e_t)}   [khung {avail_slot:.1f}s | đẹp {ideal_low}-{ideal_high} từ Việt, tối đa {max_words} từ]\n"
                 f"{seg['text']}\n"
             )
 
-        prompt = f"""Vai trò: biên kịch Việt hóa video chuyên nghiệp (Trung -> Việt, Phần {ci + 1}/{total_chunks}).
+        part_header = (
+            f"TOÀN BỘ VIDEO ({n} câu — 1 lượt duy nhất)"
+            if total_chunks == 1
+            else f"Phần {ci + 1}/{total_chunks} (câu #{sub[0]['id']} đến #{sub[-1]['id']} / tổng {n} câu)"
+        )
+        out_name_hint = (
+            "`translated_vi.srt`"
+            if total_chunks == 1
+            else f"`translated_part_{ci + 1:02d}.srt` (hệ thống tự ghép tất cả các phần)"
+        )
+        optional_header_tip = (
+            "\n5. (Tùy chọn) Ngay TRÊN block số 1 (cách 1 dòng trống), bạn có thể thêm sẵn:\n"
+            "   [TITLE: Tiêu đề video tiếng Việt cực cuốn]\n"
+            "   [HOOK: 4-6 CHỮ IN HOA GÂY TÒ MÒ TRÊN ĐẦU VIDEO 9:16]\n"
+            "   [DESCRIPTION: 2 câu mô tả ngắn chuẩn đăng YouTube/TikTok trên 1 dòng]\n"
+            "   [TAGS: review phim, phim gon, tom tat phim, ...]\n"
+            if ci == 0
+            else ""
+        )
+
+        prompt = f"""Vai trò: biên kịch Việt hóa video chuyên nghiệp (Trung -> Việt · {part_header}).
 {mode_instruction}
 
-YÊU CẦU BẮT BUỘC:
-1. Giữ NGUYÊN số thứ tự và dòng timestamp `HH:MM:SS,mmm --> HH:MM:SS,mmm` (XÓA ghi chú `(tối đa ~X từ)` ở dòng timestamp khi trả lời).
-2. Độ dài mỗi câu tiếng Việt PHẢI vừa vặn với giới hạn từ ghi bên cạnh timestamp để khi lồng tiếng không bị nói quá nhanh hoặc chồng câu sau.
-3. Xưng hô nhất quán, văn nói đời thường tự nhiên, CẤM văn dịch Hán Việt cứng nhắc.
-4. Trả về DUY NHẤT nội dung định dạng SRT chuẩn trong 1 khối mã ```srt ... ``` để tôi lưu thành file `translated_vi.srt`.
+YÊU CẦU BẮT BUỘC VỀ NHỊP ĐỌC TIẾNG VIỆT{voice_note}:
+1. Giữ NGUYÊN số thứ tự và dòng timestamp `HH:MM:SS,mmm --> HH:MM:SS,mmm` (XÓA sạch phần ghi chú `[khung ...]` bên cạnh timestamp khi trả lời).
+2. TUÂN THỦ CHẶT SỐ TỪ TIẾNG VIỆT (ÂM TIẾT) GHI TRONG NGOẶC `[đẹp X-Y từ Việt, tối đa Z từ]`:
+   - Mỗi từ tiếng Việt (1 âm tiết) tốn ~{1.0 / syl_rate:.2f}s; mỗi dấu phẩy/chấm tạo nhịp nghỉ tương đương ~1 từ.
+   - Nếu câu gốc tiếng Trung nói quá dày chữ -> HÃY TÓM GỌN Ý cho vừa khung `đẹp X-Y từ` để giọng đọc Việt trôi mượt ở tốc độ đồng đều, KHÔNG bị tua nhanh giật cục!
+   - Nếu câu ngắn dư thời gian -> viết tự nhiên, KHÔNG cố bôi dài.
+3. Chuẩn hóa số/đơn vị/tên riêng sang cách đọc tiếng Việt dễ nghe cho AI đọc (vd: `100万` -> `một triệu`, `30%` -> `ba mươi phần trăm`, bỏ ký tự Markdown `**`/`*`). Xưng hô nhất quán xuyên suốt video, CẤM văn dịch Hán Việt cứng nhắc.
+4. Trả về DUY NHẤT nội dung định dạng SRT chuẩn trong 1 khối mã ```srt ... ``` để tôi lưu thành file {out_name_hint}.{optional_header_tip}
 
---- BẢN GỐC TIẾNG TRUNG ---
+{context_block}--- BẢN GỐC TIẾNG TRUNG ---
 {''.join(srt_lines)}
 """
-        fp = pdir / f"PROMPT_DICH_PART_{ci + 1:02d}_of_{total_chunks:02d}.txt"
+        fname = "PROMPT_DICH_FULL.txt" if total_chunks == 1 else f"PROMPT_DICH_PART_{ci + 1:02d}_of_{total_chunks:02d}.txt"
+        fp = pdir / fname
         fp.write_text(prompt, encoding="utf-8")
         paths.append(fp)
 
-    print(f"[GPT BRIDGE] Đã xuất {len(paths)} file prompt dịch gửi ChatGPT tại: {pdir}")
+    print(f"[GPT BRIDGE] Đã xuất {len(paths)} file prompt dịch ({'1 file trọn bộ' if total_chunks == 1 else f'{total_chunks} phần có ngữ cảnh nối'}) tại: {pdir}")
     return paths
 
 

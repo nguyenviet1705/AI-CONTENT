@@ -578,6 +578,117 @@ def _synth_chapter_chime(sr: int = 48000) -> np.ndarray:
     return chime * attack * 0.7
 
 
+def _synth_remake_dramatic(sr: int = 48000, dur: float = 48.0) -> np.ndarray:
+    """Nhạc nền Remake kịch tính / review phim hành động: bass pulse đều + chuỗi hợp âm thứ điện ảnh."""
+    n = int(sr * dur)
+    t = np.linspace(0, dur, n, endpoint=False, dtype=np.float32)
+    # 112 BPM eighth-note pulse
+    bpm = 112.0
+    step_s = 60.0 / bpm / 2.0
+    chords = [
+        (110.00, 164.81, 220.00, 261.63),  # Am
+        (87.31, 130.81, 174.61, 220.00),   # F
+        (98.00, 146.83, 196.00, 246.94),   # G
+        (82.41, 123.47, 164.81, 207.65),   # E
+    ]
+    bar_s = (60.0 / bpm) * 4.0
+    left = np.zeros(n, dtype=np.float32)
+    right = np.zeros(n, dtype=np.float32)
+    num_steps = int(dur / step_s)
+    for k in range(num_steps):
+        st = k * step_s
+        idx = int(st * sr)
+        m = min(int(step_s * 1.4 * sr), n - idx)
+        if m <= 10:
+            break
+        lt = np.arange(m, dtype=np.float32) / sr
+        ch = chords[int(st / bar_s) % len(chords)]
+        accent = 1.0 if (k % 4 == 0) else (0.72 if k % 2 == 0 else 0.52)
+        env = np.minimum(1.0, lt / 0.010) * np.exp(-lt * 7.5) * accent
+        bass = (np.sin(2 * np.pi * ch[0] * lt) + 0.35 * np.sin(2 * np.pi * ch[0] * 2.0 * lt)) * env * 0.48
+        # Soft kick on downbeats
+        if k % 4 == 0:
+            kf = 88.0 * np.exp(-lt * 22.0) + 42.0
+            bass += np.sin(2 * np.pi * np.cumsum(kf) / sr) * np.exp(-lt * 16.0) * 0.35
+        pad_env = np.minimum(1.0, lt / 0.06) * np.exp(-lt * 2.4)
+        p_l = (np.sin(2 * np.pi * ch[1] * lt) * 0.22 + np.sin(2 * np.pi * ch[2] * lt) * 0.16) * pad_env
+        p_r = (np.sin(2 * np.pi * ch[2] * lt) * 0.18 + np.sin(2 * np.pi * ch[3] * lt) * 0.15) * pad_env
+        left[idx : idx + m] += bass + p_l
+        right[idx : idx + m] += bass + p_r
+    left = _butter_filter(left, sr, 2400.0, btype="low", order=2)
+    right = _butter_filter(right, sr, 2400.0, btype="low", order=2)
+    stereo = np.stack([left, right], axis=1)
+    stereo = _crossfade_loop(stereo, int(sr * 2.0))
+    return stereo * (0.45 / (np.max(np.abs(stereo)) + 1e-7))
+
+
+def _synth_remake_chill(sr: int = 48000, dur: float = 48.0) -> np.ndarray:
+    """Nhạc nền Remake kể chuyện cảm động / đời sống: hợp âm electric piano êm ấm không lấn giọng."""
+    n = int(sr * dur)
+    chords = [
+        (130.81, 164.81, 196.00, 246.94),  # Cmaj7
+        (110.00, 164.81, 196.00, 261.63),  # Am7
+        (174.61, 220.00, 261.63, 329.63),  # Fmaj7
+        (146.83, 196.00, 246.94, 293.66),  # G6
+    ]
+    bar_s = 3.0
+    left = np.zeros(n, dtype=np.float32)
+    right = np.zeros(n, dtype=np.float32)
+    for bi in range(int(dur / bar_s)):
+        st = bi * bar_s
+        idx = int(st * sr)
+        m = min(int(bar_s * 1.15 * sr), n - idx)
+        if m <= 10:
+            break
+        lt = np.arange(m, dtype=np.float32) / sr
+        ch = chords[bi % len(chords)]
+        env = np.minimum(1.0, lt / 0.045) * np.exp(-lt * 0.85)
+        sig_l = sum(np.sin(2 * np.pi * f * lt) * (0.30 if j == 0 else 0.20) for j, f in enumerate(ch)) * env
+        sig_r = sum(np.sin(2 * np.pi * f * 1.002 * lt) * (0.28 if j == 0 else 0.21) for j, f in enumerate(ch)) * env
+        left[idx : idx + m] += sig_l
+        right[idx : idx + m] += sig_r
+    left = _butter_filter(left, sr, 1800.0, btype="low", order=2)
+    right = _butter_filter(right, sr, 1800.0, btype="low", order=2)
+    stereo = np.stack([left, right], axis=1)
+    stereo = _crossfade_loop(stereo, int(sr * 2.5))
+    return stereo * (0.40 / (np.max(np.abs(stereo)) + 1e-7))
+
+
+def _synth_remake_upbeat(sr: int = 48000, dur: float = 48.0) -> np.ndarray:
+    """Nhạc nền Remake vui tươi / hài / mẹo vặt: nhịp pluck sáng nhẹ, tiết tấu gọn gàng 118 BPM."""
+    n = int(sr * dur)
+    bpm = 118.0
+    beat_s = 60.0 / bpm
+    step_s = beat_s / 2.0
+    melody = [261.63, 329.63, 392.00, 329.63, 293.66, 349.23, 440.00, 349.23,
+              220.00, 261.63, 329.63, 261.63, 196.00, 246.94, 293.66, 392.00]
+    bass_seq = [130.81, 146.83, 110.00, 98.00]
+    left = np.zeros(n, dtype=np.float32)
+    right = np.zeros(n, dtype=np.float32)
+    for k in range(int(dur / step_s)):
+        st = k * step_s
+        idx = int(st * sr)
+        m = min(int(step_s * 1.5 * sr), n - idx)
+        if m <= 10:
+            break
+        lt = np.arange(m, dtype=np.float32) / sr
+        f = melody[k % len(melody)]
+        pluck = (np.sin(2 * np.pi * f * lt) + 0.28 * np.sin(2 * np.pi * f * 2.0 * lt)) * np.minimum(1.0, lt / 0.006) * np.exp(-lt * 11.0)
+        pan = 0.65 if (k % 2 == 0) else 0.35
+        left[idx : idx + m] += pluck * pan * 0.32
+        right[idx : idx + m] += pluck * (1.0 - pan) * 0.32
+        if k % 2 == 0:
+            bf = bass_seq[(k // 8) % len(bass_seq)]
+            b_sig = np.sin(2 * np.pi * bf * lt) * np.minimum(1.0, lt / 0.01) * np.exp(-lt * 5.5) * 0.36
+            left[idx : idx + m] += b_sig
+            right[idx : idx + m] += b_sig
+    left = _butter_filter(left, sr, 2600.0, btype="low", order=2)
+    right = _butter_filter(right, sr, 2600.0, btype="low", order=2)
+    stereo = np.stack([left, right], axis=1)
+    stereo = _crossfade_loop(stereo, int(sr * 2.0))
+    return stereo * (0.42 / (np.max(np.abs(stereo)) + 1e-7))
+
+
 STARTER_HORROR_SFX_NAMES = (
     "go_cua",
     "buoc_chan",
@@ -607,15 +718,18 @@ STARTER_HORROR_SFX_NAMES = (
 
 
 def ensure_starter_audio_pack(workspace_root: str | Path, overwrite: bool = False, sr: int = 48000) -> Dict[str, Path]:
-    """Tạo trọn bộ 35 file nhạc nền, ambience và 24 SFX kinh dị sạch bản quyền nếu chưa có."""
+    """Tạo trọn bộ 38 file nhạc nền (4 kinh dị + 4 remake + 1 audiobook), ambience và 24 SFX kinh dị sạch bản quyền nếu chưa có."""
     assets = Path(workspace_root) / "assets"
     specs = {
-        # Nhạc nền (4 bản kinh dị + remake + audiobook)
+        # Nhạc nền (4 bản kinh dị + 4 bản remake đa phong cách + audiobook)
         "music/horror/starter_dark_drone.wav": lambda: _synth_dark_drone(sr),
         "music/horror/starter_heavy_horror_drone.wav": lambda: _synth_heavy_horror_drone(sr),
         "music/horror/starter_horror_tension_pulse.wav": lambda: _synth_horror_tension_pulse(sr),
         "music/horror/starter_horror_ghost_piano.wav": lambda: _synth_horror_ghost_piano(sr),
         "music/remake/starter_remake_bg.wav": lambda: _synth_warm_pad(sr, 60.0, (146.83, 174.61, 220.0, 261.63)),
+        "music/remake/starter_remake_dramatic.wav": lambda: _synth_remake_dramatic(sr),
+        "music/remake/starter_remake_chill.wav": lambda: _synth_remake_chill(sr),
+        "music/remake/starter_remake_upbeat.wav": lambda: _synth_remake_upbeat(sr),
         "music/audiobook/starter_night_pad.wav": lambda: _synth_warm_pad(sr, 60.0, (130.81, 164.81, 196.0, 246.94)),
         # Ambience (4 bối cảnh đêm)
         "ambience/mua_dem.wav": lambda: _synth_rain(sr),

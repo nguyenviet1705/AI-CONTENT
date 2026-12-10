@@ -369,6 +369,146 @@ def fit_audio_to_slot(
     return out_wav, fast_wav_duration(out_wav, strict=True)
 
 
+CALIBRATION_TEXT_VI = (
+    "Hôm nay trời mưa nhẹ, anh ấy bước nhanh qua con phố nhỏ rồi dừng lại trước cánh cửa cũ kỹ bên kia đường."
+)
+CALIBRATION_SYLLABLES = len(CALIBRATION_TEXT_VI.split())
+
+
+def calibrate_voice_rate(
+    engine: "VieNeuEngine",
+    voice_spec: str,
+    samples_dir: Path,
+    tmp_dir: Path,
+    base_speed: float = 1.0,
+    pitch_semitones: float = 0.0,
+    overhead_sec: float = 0.16,
+) -> Dict[str, Any]:
+    """Đo tốc độ đọc tiếng Việt thực tế (âm tiết/giây) của đúng giọng VieNeu đã chọn (~1.5s trên GPU)."""
+    tmp_dir = Path(tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    raw_cal = tmp_dir / "_voice_cal_raw.wav"
+    fx_cal = tmp_dir / "_voice_cal_fx.wav"
+    v_name, v_ref = engine.resolve_voice(voice_spec, samples_dir)
+    engine.synth_batch_to_files([(CALIBRATION_TEXT_VI, raw_cal)], voice=v_name, ref_audio=v_ref, skip_existing=False)
+    apply_voice_fx(raw_cal, fx_cal, speed=float(base_speed), pitch_semitones=float(pitch_semitones))
+    dur = fast_wav_duration(fx_cal, strict=True)
+    # 1 dấu phẩy (~0.20s) + overhead khởi động (~0.16s)
+    net_speech = max(0.8, dur - overhead_sec - 0.20)
+    syl_per_sec = max(2.4, min(6.2, CALIBRATION_SYLLABLES / net_speech))
+    return {
+        "voice": str(voice_spec),
+        "base_speed": float(base_speed),
+        "pitch_semitones": float(pitch_semitones),
+        "sample_syllables": CALIBRATION_SYLLABLES,
+        "sample_duration_sec": round(dur, 3),
+        "syllables_per_sec": round(syl_per_sec, 2),
+        "overhead_sec": float(overhead_sec),
+        "calibrated": True,
+    }
+
+
+def plan_smooth_dub_schedule(
+    raw_durations: List[float],
+    segments: List[Dict[str, Any]],
+    src_dur: float,
+    *,
+    base_speed: float = 1.0,
+    max_speedup_ratio: float = 1.10,
+    max_step_delta: float = 0.05,
+    lead_borrow_sec: float = 0.14,
+    syllables_per_sec: float = 3.8,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Lập lịch tốc độ & mốc thời gian lồng tiếng mượt — KHÔNG kéo chậm câu ngắn, KHÔNG nhảy tốc độ đột ngột.
+
+    Nguyên tắc:
+    1. Tốc độ nền >= base_speed (câu ngắn giữ nguyên tốc độ tự nhiên thay vì kéo chậm giả tạo).
+    2. Trước khi tua nhanh, ưu tiên mượn khoảng im lặng kề trước (tối đa lead_borrow_sec) và khoảng trống tới câu sau.
+    3. Giới hạn trần tua chặt (<= base_speed * max_speedup_ratio, mặc định +10%) và làm mượt chênh lệch giữa 2 câu liền kề (<= max_step_delta = 5%).
+    4. Trả về danh sách cảnh báo QA cho những câu bị dịch quá dài để người dùng biết chính xác câu nào nên rút gọn.
+    """
+    n = len(segments)
+    if n == 0:
+        return [], []
+
+    base_spd = max(0.85, min(1.30, float(base_speed)))
+    max_ratio = max(1.02, min(1.35, float(max_speedup_ratio)))
+    max_spd = base_spd * max_ratio
+    step_delta = max(0.01, float(max_step_delta))
+
+    # Pass 1: Tính tốc độ mong muốn cho từng câu dựa trên khoảng trống đàn hồi thực tế
+    desired_speeds: List[float] = []
+    elastic_slots: List[float] = []
+    for i, seg in enumerate(segments):
+        raw_d = max(0.05, float(raw_durations[i]))
+        d_at_base = raw_d / base_spd
+        s_t = float(seg["start"])
+        e_t = float(seg["end"])
+        prev_end = float(segments[i - 1]["end"]) if i > 0 else 0.0
+        next_start = float(segments[i + 1]["start"]) if (i + 1 < n) else max(src_dur, e_t + 1.0)
+        lead_room = min(lead_borrow_sec, max(0.0, s_t - prev_end - 0.06)) if i > 0 else min(lead_borrow_sec, max(0.0, s_t))
+        avail = max(e_t - s_t, (next_start - (s_t - lead_room)) - 0.06)
+        avail = max(0.45, avail)
+        elastic_slots.append(avail)
+
+        if d_at_base <= avail:
+            desired_speeds.append(base_spd)
+        else:
+            needed = raw_d / avail
+            desired_speeds.append(min(max_spd, max(base_spd, needed)))
+
+    # Pass 2: Làm mượt tốc độ hai chiều (forward + backward) để 2 câu liền kề KHÔNG BAO GIỜ lệch quá max_step_delta
+    smooth_speeds = list(desired_speeds)
+    for i in range(1, n):
+        if smooth_speeds[i] > smooth_speeds[i - 1] + step_delta:
+            smooth_speeds[i] = smooth_speeds[i - 1] + step_delta
+    for i in range(n - 2, -1, -1):
+        if smooth_speeds[i] > smooth_speeds[i + 1] + step_delta:
+            smooth_speeds[i] = smooth_speeds[i + 1] + step_delta
+    # Giới hạn không tụt dưới base_spd và không vượt max_spd
+    smooth_speeds = [round(max(base_spd, min(max_spd, s)), 4) for s in smooth_speeds]
+
+    # Pass 3: Tính lịch phát không chồng lời + phát hiện câu vượt khung cần báo QA
+    plan: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    cursor_end = 0.0
+    for i, seg in enumerate(segments):
+        raw_d = max(0.05, float(raw_durations[i]))
+        spd = smooth_speeds[i]
+        est_dur = raw_d / spd
+        s_t = float(seg["start"])
+        # Nếu cần, mượn nhẹ khoảng trống ngay trước mốc gốc (nhưng luôn cách câu trước >= 0.04s)
+        earliest = cursor_end + 0.04 if i > 0 else 0.0
+        target_start = s_t
+        if s_t + est_dur > (float(segments[i + 1]["start"]) - 0.06 if i + 1 < n else max(src_dur, float(seg["end"]) + 0.8)):
+            target_start = max(earliest, s_t - lead_borrow_sec)
+        start_t = max(earliest, target_start)
+        end_t = start_t + est_dur
+        cursor_end = end_t
+
+        next_s = float(segments[i + 1]["start"]) if (i + 1 < n) else max(src_dur, float(seg["end"]) + 1.0)
+        overflow = end_t - (next_s - 0.04)
+        if overflow > 0.35:
+            trim_words = max(2, int(round(overflow * max(2.5, syllables_per_sec))))
+            seg_id = seg.get("id", i + 1)
+            warnings.append(
+                f"Câu #{seg_id} (mốc {s_t:.1f}s): dài dư ~{overflow:.2f}s (tốc độ đang khóa mượt {spd:.2f}x) "
+                f"-> gợi ý rút gọn ~{trim_words} từ trong translated_vi.srt nếu muốn khớp hình tuyệt đối."
+            )
+
+        plan.append({
+            "index": i,
+            "id": seg.get("id", i + 1),
+            "start": round(start_t, 3),
+            "est_end": round(end_t, 3),
+            "speed": spd,
+            "elastic_slot": round(elastic_slots[i], 3),
+            "overflow_sec": round(max(0.0, overflow), 3),
+        })
+
+    return plan, warnings
+
+
 def concat_wavs(wav_paths: List[Path], out_wav: Path) -> Path:
     """Nối danh sách file WAV (cùng 48kHz mono) qua staging nguyên tử không suy hao."""
     out_wav = Path(out_wav)

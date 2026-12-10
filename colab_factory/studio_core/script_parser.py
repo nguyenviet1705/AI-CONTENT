@@ -31,8 +31,9 @@ DIRECTIVE_RE = re.compile(
     r"OVERLAY|OVERLAY_MODE|CCTV|CCTV_LABEL|"
     r"IMAGE_MODE|IMAGE_SOURCE_MODE|SEED|IMAGE_SEED|"
     r"TEMPLATE|VIDEO_TEMPLATE|AI_COVER|GENERATE_AI_COVER|COVER_PROMPT|COVER_PROMPT_EN|"
-    r"ASPECT|ASPECT_RATIO|HARDSUB|HARDSUB_CLEAN_MODE|BLUR_RATIO|BLUR_HEIGHT_RATIO|"
-    r"MIRROR|MIRROR_HORIZONTAL|BURN_SUB|BURN_SUBTITLES"
+    r"ASPECT|ASPECT_RATIO|HARDSUB|HARDSUB_CLEAN_MODE|BLUR_RATIO|BLUR_HEIGHT_RATIO|BLUR_OFFSET|BLUR_BOTTOM_OFFSET|"
+    r"MIRROR|MIRROR_HORIZONTAL|BURN_SUB|BURN_SUBTITLES|SUB_STYLE|SUBTITLE_STYLE|"
+    r"HOOK|TOP_HOOK|TOP_HOOK_TITLE|AUDIO_MIX|AUDIO_MIX_MODE|ORIG_DB|ORIGINAL_BG_DB"
     r")\s*:\s*(.*?)\]$",
     re.IGNORECASE,
 )
@@ -98,10 +99,21 @@ _DIRECTIVE_KEY_MAP = {
     "hardsub_clean_mode": "hardsub_clean_mode",
     "blur_ratio": "blur_height_ratio",
     "blur_height_ratio": "blur_height_ratio",
+    "blur_offset": "blur_bottom_offset",
+    "blur_bottom_offset": "blur_bottom_offset",
     "mirror": "mirror_horizontal",
     "mirror_horizontal": "mirror_horizontal",
     "burn_sub": "burn_subtitles",
     "burn_subtitles": "burn_subtitles",
+    "sub_style": "subtitle_style",
+    "subtitle_style": "subtitle_style",
+    "hook": "top_hook_title",
+    "top_hook": "top_hook_title",
+    "top_hook_title": "top_hook_title",
+    "audio_mix": "audio_mix_mode",
+    "audio_mix_mode": "audio_mix_mode",
+    "orig_db": "original_bg_db",
+    "original_bg_db": "original_bg_db",
 }
 
 
