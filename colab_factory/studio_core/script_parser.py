@@ -33,6 +33,7 @@ DIRECTIVE_RE = re.compile(
     r"TEMPLATE|VIDEO_TEMPLATE|AI_COVER|GENERATE_AI_COVER|COVER_PROMPT|COVER_PROMPT_EN|"
     r"ASPECT|ASPECT_RATIO|HARDSUB|HARDSUB_CLEAN_MODE|BLUR_RATIO|BLUR_HEIGHT_RATIO|BLUR_OFFSET|BLUR_BOTTOM_OFFSET|"
     r"MIRROR|MIRROR_HORIZONTAL|BURN_SUB|BURN_SUBTITLES|SUB_STYLE|SUBTITLE_STYLE|"
+    r"CLEAN_BILIBILI|CLEAN_BILIBILI_LOGO|CLEAN_TOP_TEXT|CLEAN_TOP_DISCLAIMER|"
     r"HOOK|TOP_HOOK|TOP_HOOK_TITLE|AUDIO_MIX|AUDIO_MIX_MODE|ORIG_DB|ORIGINAL_BG_DB"
     r")\s*:\s*(.*?)\]$",
     re.IGNORECASE,
@@ -105,6 +106,10 @@ _DIRECTIVE_KEY_MAP = {
     "blur_bottom_offset": "blur_bottom_offset",
     "mirror": "mirror_horizontal",
     "mirror_horizontal": "mirror_horizontal",
+    "clean_bilibili": "clean_bilibili_logo",
+    "clean_bilibili_logo": "clean_bilibili_logo",
+    "clean_top_text": "clean_top_disclaimer",
+    "clean_top_disclaimer": "clean_top_disclaimer",
     "burn_sub": "burn_subtitles",
     "burn_subtitles": "burn_subtitles",
     "sub_style": "subtitle_style",

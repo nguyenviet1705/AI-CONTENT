@@ -415,6 +415,51 @@ def _slice_and_shift_subs(
     return out
 
 
+def _build_top_delogo_filters(
+    frame_w: int,
+    frame_h: int,
+    *,
+    mirror_horizontal: bool = False,
+    clean_bilibili_logo: bool = False,
+    clean_top_disclaimer: bool = False,
+) -> List[str]:
+    """Tạo bộ lọc FFmpeg delogo nội suy nền xóa sạch logo Bilibili và dòng chữ cảnh báo mép trên.
+
+    Tọa độ chuẩn đo thực nghiệm trên khung hình Bilibili 16:9 gốc (chỉ xóa đúng vùng có chữ/logo,
+    không làm mờ vùng trống ở giữa, tự đổi bên trái/phải theo trạng thái lật gương `mirror_horizontal`).
+    """
+    if frame_w < 48 or frame_h < 48:
+        return []
+    filters: List[str] = []
+
+    def _safe_delogo(x_frac: float, y_frac: float, w_frac: float, h_frac: float) -> Optional[str]:
+        x = max(1, min(frame_w - 4, int(round(frame_w * x_frac))))
+        y = max(1, min(frame_h - 4, int(round(frame_h * y_frac))))
+        w = max(2, min(frame_w - x - 1, int(round(frame_w * w_frac))))
+        h = max(2, min(frame_h - y - 1, int(round(frame_h * h_frac))))
+        if w < 2 or h < 2:
+            return None
+        return f"delogo=x={x}:y={y}:w={w}:h={h}:show=0"
+
+    if clean_bilibili_logo:
+        # Khi lật gương: logo Bilibili + ID nằm góc trên-phải (x=81.8%..99.0%, y=1.4%..10.4%)
+        # Khi không lật: nằm góc trên-trái đối xứng (x=1.0%..18.2%)
+        bx = 0.818 if mirror_horizontal else 0.010
+        f = _safe_delogo(bx, 0.014, 0.172, 0.090)
+        if f:
+            filters.append(f)
+
+    if clean_top_disclaimer:
+        # Khi lật gương: dòng cảnh báo tiếng Trung dài trải từ trên-trái (x=0.5%..66.0%, y=1.0%..6.6%)
+        # Chừa nguyên phần trống 66%..81.8% phía trên không bị che thừa!
+        dx = 0.005 if mirror_horizontal else 0.340
+        f = _safe_delogo(dx, 0.010, 0.655, 0.056)
+        if f:
+            filters.append(f)
+
+    return filters
+
+
 def render_remake_mode_a_video(
     source_video: Path,
     mixed_audio_wav: Path,
@@ -436,6 +481,8 @@ def render_remake_mode_a_video(
     top_hook_title: str = "",
     parallel_workers: int = 2,
     parallel_min_dur_sec: float = 480.0,
+    clean_bilibili_logo: bool = False,
+    clean_top_disclaimer: bool = False,
 ) -> Path:
     """Biến đổi video nguồn (Chế độ A) với staging & probe bảo toàn master cũ.
 
@@ -488,15 +535,25 @@ def render_remake_mode_a_video(
     )
     hook_filters = _build_top_hook_filters(top_hook_title, workspace_root, aspect)
 
+    delogo_filters = _build_top_delogo_filters(
+        src_w,
+        src_h,
+        mirror_horizontal=bool(mirror_horizontal),
+        clean_bilibili_logo=bool(clean_bilibili_logo),
+        clean_top_disclaimer=bool(clean_top_disclaimer),
+    )
+
     def _build_filtergraph(chunk_ass_path: Optional[Path], add_tpad: bool) -> Tuple[str, str]:
         fc_parts: List[str] = []
         prep_filters: List[str] = []
 
+        if mirror_horizontal:
+            prep_filters.append("hflip")
+        # Xóa logo Bilibili + dòng cảnh báo trên khung hình gốc (sau lật gương, trước crop_zoom và trước vẽ tên kênh)
+        prep_filters.extend(delogo_filters)
         if hardsub_clean_mode == "crop_zoom":
             keep_h = max(0.70, 1.0 - float(blur_height_ratio))
             prep_filters.append(f"crop=iw:ih*{keep_h:.3f}:0:0")
-        if mirror_horizontal:
-            prep_filters.append("hflip")
 
         prep_filters.append("eq=contrast=1.05:saturation=1.08:brightness=0.01")
         if add_tpad:

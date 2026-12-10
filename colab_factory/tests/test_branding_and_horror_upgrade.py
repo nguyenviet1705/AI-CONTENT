@@ -1211,3 +1211,68 @@ def test_remake_parallel_two_stream_render_and_missing_srt_spot_linter(tmp_path:
     joined = "\n".join(warns)
     assert "#2" in joined and "00:10" in joined, f"Expected exact missing spot #2 (00:10), got: {warns}"
     assert "#3" not in joined, f"Short scream #3 should not be flagged as missing dialogue: {warns}"
+
+
+def test_bilibili_logo_and_top_disclaimer_delogo_toggles_erase_only_target_regions(tmp_path: Path):
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from studio_core.video_renderer import render_remake_mode_a_video
+
+    ws = init_test_workspace(tmp_path)
+    W, H = 640, 360
+    # Build dark background with 3 bright white markers:
+    # 1) Bilibili logo position (un-mirrored top-left -> becomes top-right after hflip)
+    # 2) Top disclaimer position (un-mirrored top-right -> becomes top-left after hflip)
+    # 3) Untouched middle-top reference patch at x=73% (after hflip -> x=27%? No, put at x=26% unflipped -> x=74% flipped!)
+    img = Image.new("RGB", (W, H), (25, 28, 22))
+    dr = ImageDraw.Draw(img)
+    # Unflipped top-left logo (will flip to x=83%..97%, y=3%..8%)
+    dr.rectangle([int(W * 0.03), int(H * 0.03), int(W * 0.16), int(H * 0.08)], fill=(255, 255, 255))
+    # Unflipped top-right disclaimer (will flip to x=2%..62%, y=2%..5%)
+    dr.rectangle([int(W * 0.38), int(H * 0.025), int(W * 0.98), int(H * 0.05)], fill=(255, 255, 255))
+    # Unflipped untouched gap marker at x=23%..29% (will flip to x=71%..77%, right between disclaimer 66% and logo 81.8%!)
+    dr.rectangle([int(W * 0.23), int(H * 0.025), int(W * 0.29), int(H * 0.06)], fill=(255, 255, 255))
+
+    src_png = tmp_path / "bili_frame.png"
+    img.save(src_png)
+    src_mp4 = tmp_path / "bili_src.mp4"
+    wav_p = make_tone_wav(tmp_path / "bili_mix.wav", seconds=1.0, freq=260.0)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-loop", "1", "-t", "1.0", "-i", str(src_png),
+            "-i", str(wav_p), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(src_mp4),
+        ],
+        check=True,
+    )
+
+    out_clean = tmp_path / "bili_cleaned.mp4"
+    render_remake_mode_a_video(
+        source_video=src_mp4,
+        mixed_audio_wav=wav_p,
+        sub_segments=[],
+        out_mp4=out_clean,
+        workspace_root=ws,
+        aspect="16:9",
+        hardsub_clean_mode="none",
+        mirror_horizontal=True,
+        burn_subtitles=False,
+        prefer_nvenc=False,
+        clean_bilibili_logo=True,
+        clean_top_disclaimer=True,
+    )
+    assert out_clean.exists()
+    out_png = tmp_path / "bili_out_frame.png"
+    subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(out_clean), "-vframes", "1", str(out_png)],
+        check=True,
+    )
+    arr = np.array(Image.open(out_png).convert("L"))
+    oH, oW = arr.shape
+    logo_mean = float(arr[int(oH * 0.035) : int(oH * 0.075), int(oW * 0.85) : int(oW * 0.96)].mean())
+    disc_mean = float(arr[int(oH * 0.028) : int(oH * 0.048), int(oW * 0.05) : int(oW * 0.60)].mean())
+    gap_mean = float(arr[int(oH * 0.030) : int(oH * 0.055), int(oW * 0.72) : int(oW * 0.76)].mean())
+
+    assert logo_mean < 60.0, f"Bilibili logo region must be cleanly erased by delogo (mean={logo_mean:.1f})"
+    assert disc_mean < 60.0, f"Top Chinese disclaimer region must be cleanly erased by delogo (mean={disc_mean:.1f})"
+    assert gap_mean > 200.0, f"Untouched gap between disclaimer and logo must stay intact (mean={gap_mean:.1f})"
