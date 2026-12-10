@@ -995,3 +995,63 @@ def test_custom_mp3_voice_clone_auto_converts_and_clear_missing_error(tmp_path: 
     # 2. Missing audio file gives clear Vietnamese FileNotFoundError instead of passing filename as preset!
     with pytest.raises(FileNotFoundError, match="assets/voice_samples"):
         eng.resolve_voice("KhongTonTai.mp3", samples_dir)
+
+
+def test_demucs_low_ram_chunking_flags_and_sigkill_fallback_to_low_original(tmp_path: Path):
+    import shutil
+    import tempfile
+    from studio_core import audio_mixer
+    from studio_core.colab_env import probe_duration
+
+    src_mp4 = make_test_mp4(tmp_path / "long_clip.mp4", seconds=3.2, freq=440.0, with_audio=True)
+    real_run = subprocess.run
+    seen_cmds = []
+
+    def fake_chunked_demucs(cmd, *args, **kwargs):
+        if cmd and "demucs" in str(cmd[0]).lower():
+            seen_cmds.append(list(cmd))
+            out_dir = Path(cmd[cmd.index("-o") + 1])
+            in_wav = Path(cmd[-1])
+            stem_dir = out_dir / "htdemucs" / in_wav.stem
+            stem_dir.mkdir(parents=True, exist_ok=True)
+            # Copy chunk input as simulated no_vocals.wav
+            shutil.copy2(in_wav, stem_dir / "no_vocals.wav")
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, *args, **kwargs)
+
+    # 1. Verify multi-chunk slicing + local temp staging + low-RAM flags + real FFmpeg concat
+    out_chunked = tmp_path / "out_dir" / "bed_chunked.wav"
+    with patch.object(audio_mixer.shutil, "which", return_value="demucs"), \
+            patch.object(audio_mixer.subprocess, "run", side_effect=fake_chunked_demucs):
+        bed_p, actual_mode = audio_mixer.extract_original_audio_bed(
+            src_mp4, out_chunked, mode="demucs_sfx_bed", has_cuda=True, demucs_chunk_sec=1.2
+        )
+
+    assert actual_mode == "demucs_sfx_bed"
+    assert bed_p == out_chunked and out_chunked.exists()
+    assert len(seen_cmds) >= 3, f"Expected >=3 chunks for 3.2s audio with 1.2s chunk_sec, got {len(seen_cmds)}"
+    for cmd in seen_cmds:
+        assert "--segment" in cmd and cmd[cmd.index("--segment") + 1] == "7"
+        assert "--shifts" in cmd and cmd[cmd.index("--shifts") + 1] == "0"
+        assert "-j" in cmd and cmd[cmd.index("-j") + 1] == "1"
+        out_arg = Path(cmd[cmd.index("-o") + 1]).resolve()
+        # Must stage in system local temp dir, NOT in Drive/out_dir
+        assert str(out_arg).startswith(str(Path(tempfile.gettempdir()).resolve()))
+    assert abs(probe_duration(out_chunked, strict=True) - 3.2) < 0.35
+
+    # 2. Verify Linux OOM Killer SIGKILL (-9) cleanly falls back to low_original instead of crashing Step 3
+    def fake_sigkill_demucs(cmd, *args, **kwargs):
+        if cmd and "demucs" in str(cmd[0]).lower():
+            raise subprocess.CalledProcessError(-9, cmd)
+        return real_run(cmd, *args, **kwargs)
+
+    out_fallback = tmp_path / "out_dir" / "bed_oom_fallback.wav"
+    with patch.object(audio_mixer.shutil, "which", return_value="demucs"), \
+            patch.object(audio_mixer.subprocess, "run", side_effect=fake_sigkill_demucs):
+        bed_fb, mode_fb = audio_mixer.extract_original_audio_bed(
+            src_mp4, out_fallback, mode="demucs_sfx_bed", has_cuda=True
+        )
+
+    assert mode_fb == "low_original"
+    assert bed_fb == out_fallback and out_fallback.exists()
+    assert abs(probe_duration(out_fallback, strict=True) - 3.2) < 0.35

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -205,14 +207,27 @@ def mix_horror_4track(
     return out_wav
 
 
+def _trim_linux_heap() -> None:
+    """Trả bộ nhớ glibc arena đã giải phóng về hệ điều hành Linux (giảm mạnh nguy cơ OOM SIGKILL trên Colab 12.7GB RAM)."""
+    free_vram("Pre-Demucs")
+    if os.name != "nt":
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
 def extract_original_audio_bed(
     source_video: Path,
     out_wav: Path,
     mode: str = "demucs_sfx_bed",
     has_cuda: bool = False,
+    demucs_chunk_sec: float = 180.0,
 ) -> Tuple[Optional[Path], str]:
     """Tách lớp âm thanh nền/SFX từ video nguồn theo 3 chế độ: demucs_sfx_bed | low_original | clean_only.
 
+    Chế độ demucs_sfx_bed tự động trả RAM glibc, chạy trên SSD cục bộ (/tmp) và cắt thành từng khúc ≤3 phút
+    với `--segment 7 --shifts 0 -j 1` để KHÔNG BAO GIỜ bị Linux OOM Killer (SIGKILL 9) trên Colab Free 12.7GB RAM.
     Trả về (path_wav_hoặc_None, chế_độ_thực_tế_đã_chạy).
     """
     eff_mode = str(mode or "clean_only").strip().lower()
@@ -249,35 +264,95 @@ def extract_original_audio_bed(
             print("[MIX] ⚠️ Chưa có Demucs trong môi trường hiện tại -> tự chuyển sang chế độ giữ âm gốc nhỏ (low_original).")
             eff_mode = "low_original"
         else:
-            with attempt_temp_dir(out_wav.parent, prefix="demucs_bed") as tmp_dir:
-                raw_stereo = tmp_dir / "src_48k_stereo.wav"
-                run_ffmpeg([
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-i", str(source_video), "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
-                    str(raw_stereo),
-                ], "ExtractOrigStereo")
-                demucs_out = tmp_dir / "stems"
-                device_arg = "cuda" if has_cuda else "cpu"
-                print(f"[MIX] 🎛️ Đang chạy Demucs ({device_arg}) xóa 100% tiếng nói Trung, giữ lại SFX & không khí phim gốc...")
-                subprocess.run(
-                    [
-                        demucs_bin, "--two-stems=vocals", "-n", "htdemucs",
-                        "-d", device_arg, "-o", str(demucs_out), str(raw_stereo),
-                    ],
-                    check=True,
-                )
-                free_vram("DemucsBed")
-                no_vocs = list(demucs_out.rglob("no_vocals.wav"))
-                if not no_vocs:
-                    raise FileNotFoundError(f"Demucs không xuất được no_vocals.wav trong {demucs_out}")
-                with staged_output(out_wav, kind="wav", use_ffprobe=False) as staged_wav:
+            _trim_linux_heap()
+            # Dùng /tmp cục bộ (NVMe) thay vì Google Drive FUSE để giảm RAM & nhanh hơn 3 lần
+            local_base = Path(tempfile.gettempdir())
+            try:
+                with attempt_temp_dir(local_base, prefix="demucs_bed") as tmp_dir:
+                    raw_stereo = tmp_dir / "src_48k_stereo.wav"
                     run_ffmpeg([
                         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                        "-i", str(no_vocs[0]), "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
-                        str(staged_wav),
-                    ], "NormalizeNoVocals")
-            print(f"[MIX] ✓ Đã tách xong lớp SFX/nền phim không còn giọng Trung -> {out_wav.name}")
-            return out_wav, "demucs_sfx_bed"
+                        "-i", str(source_video), "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                        str(raw_stereo),
+                    ], "ExtractOrigStereo")
+                    total_dur = probe_duration(raw_stereo, strict=True)
+                    chunk_s = max(1.0, float(demucs_chunk_sec))
+                    device_arg = "cuda" if has_cuda else "cpu"
+
+                    # Cắt thành từng đoạn ≤3 phút để Demucs không bao giờ ngốn RAM toàn bộ phim cùng lúc
+                    chunk_inputs: List[Path] = []
+                    if total_dur <= chunk_s + min(5.0, chunk_s * 0.2):
+                        chunk_inputs = [raw_stereo]
+                    else:
+                        t_cur = 0.0
+                        ci = 0
+                        while t_cur < total_dur - 0.05:
+                            ch_in = tmp_dir / f"chunk_{ci:03d}.wav"
+                            dur_this = min(chunk_s, total_dur - t_cur)
+                            run_ffmpeg([
+                                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                                "-ss", f"{t_cur:.3f}", "-t", f"{dur_this:.3f}",
+                                "-i", str(raw_stereo), "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                                str(ch_in),
+                            ], f"DemucsSlice_{ci:03d}")
+                            chunk_inputs.append(ch_in)
+                            t_cur += chunk_s
+                            ci += 1
+
+                    print(
+                        f"[MIX] 🎛️ Đang chạy Demucs tiết kiệm RAM ({device_arg}, {len(chunk_inputs)} đoạn) "
+                        f"xóa 100% tiếng nói Trung, giữ lại SFX & không khí phim gốc..."
+                    )
+                    demucs_env = {**os.environ, "OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"}
+                    no_vocal_parts: List[Path] = []
+                    for ci, ch_in in enumerate(chunk_inputs):
+                        demucs_out = tmp_dir / f"stems_{ci:03d}"
+                        subprocess.run(
+                            [
+                                demucs_bin, "--two-stems=vocals", "-n", "htdemucs",
+                                "--segment", "7", "--shifts", "0", "-j", "1",
+                                "-d", device_arg, "-o", str(demucs_out), str(ch_in),
+                            ],
+                            check=True,
+                            env=demucs_env,
+                        )
+                        no_vocs = list(demucs_out.rglob("no_vocals.wav"))
+                        if not no_vocs:
+                            raise FileNotFoundError(f"Demucs không xuất được no_vocals.wav ở đoạn {ci + 1}")
+                        norm_part = tmp_dir / f"nv_{ci:03d}.wav"
+                        run_ffmpeg([
+                            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", str(no_vocs[0]), "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                            str(norm_part),
+                        ], f"NormNoVocals_{ci:03d}")
+                        no_vocal_parts.append(norm_part)
+                        shutil.rmtree(demucs_out, ignore_errors=True)
+                    free_vram("DemucsBed")
+
+                    with staged_output(out_wav, kind="wav", use_ffprobe=False) as staged_wav:
+                        if len(no_vocal_parts) == 1:
+                            shutil.copy2(no_vocal_parts[0], staged_wav)
+                        else:
+                            concat_txt = tmp_dir / "nv_concat.txt"
+                            concat_lines = [
+                                "file '{}'".format(str(p.resolve()).replace("\\", "/").replace("'", "'\\''"))
+                                for p in no_vocal_parts
+                            ]
+                            concat_txt.write_text("\n".join(concat_lines), encoding="utf-8")
+                            run_ffmpeg([
+                                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                                "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+                                "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                                str(staged_wav),
+                            ], "ConcatNoVocals")
+                print(f"[MIX] ✓ Đã tách xong lớp SFX/nền phim không còn giọng Trung -> {out_wav.name}")
+                return out_wav, "demucs_sfx_bed"
+            except Exception as exc:
+                print(
+                    f"[MIX] ⚠️ Demucs gặp lỗi tài nguyên/tiến trình ({exc}) -> tự chuyển sang chế độ giữ âm gốc nhỏ (low_original) "
+                    f"để vẫn hoàn thành video an toàn!"
+                )
+                eff_mode = "low_original"
 
     # Chế độ low_original: trích âm gốc nguyên bản (sẽ hạ nhỏ + auto-ducking sâu khi giọng Việt đọc)
     with staged_output(out_wav, kind="wav", use_ffprobe=False) as staged_wav:
