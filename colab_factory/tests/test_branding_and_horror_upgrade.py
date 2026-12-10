@@ -935,5 +935,28 @@ def test_nb01_step1_passes_numpy_float32_to_whisper_bypassing_pyav(tmp_path: Pat
         arr = received_inputs[0]
         assert isinstance(arr, np.ndarray) and arr.dtype == np.float32 and arr.ndim == 1
         assert len(arr) > 16000
+
+        # Also verify graceful CPU fallback if CUDA raises libcublas.so.12 RuntimeError!
+        seen_devices = []
+
+        class CublasFailWhisper:
+            def __init__(self, _model, device="cpu", compute_type="int8"):
+                self.device = device
+                seen_devices.append((device, compute_type))
+
+            def transcribe(self, audio, *_, **__):
+                if self.device == "cuda":
+                    raise RuntimeError("Library libcublas.so.12 is not found or cannot be loaded")
+                return ([SimpleNamespace(start=0.0, end=1.2, text="你好")], {})
+
+        env["HW"]["cuda"] = True
+        with patch.dict(sys.modules, {"faster_whisper": SimpleNamespace(WhisperModel=CublasFailWhisper)}):
+            exec_notebook_cell(
+                "NB01*.ipynb",
+                "Bước 1: Chép lời tiếng Trung",
+                env,
+                {"FORCE_RERUN_ASR = False": "FORCE_RERUN_ASR = True", "CALIBRATE_VOICE_SPEED = True": "CALIBRATE_VOICE_SPEED = False"},
+            )
+        assert ("cuda", "float16") in seen_devices and ("cpu", "int8") in seen_devices
     finally:
         env["CKPT"].release_lock()
