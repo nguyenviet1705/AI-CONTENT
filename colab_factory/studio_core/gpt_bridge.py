@@ -249,6 +249,74 @@ def merge_micro_zh_segments(
     return merged
 
 
+def estimate_segment_voice_hints(
+    wav_path: str | Path,
+    segments_zh: List[Dict[str, Any]],
+) -> Dict[int, str]:
+    """Ước lượng nhanh cao độ cơ bản F0 (Nam/Nữ) của từng đoạn thoại bằng NumPy (0 thư viện nặng, ~0.2s)."""
+    hints: Dict[int, str] = {}
+    p = Path(wav_path)
+    if not p.exists() or not segments_zh:
+        return hints
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        audio, sr = sf.read(str(p), dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        if len(audio) < sr // 4:
+            return hints
+
+        min_lag = max(1, int(sr / 330.0))  # ~330 Hz
+        max_lag = max(min_lag + 2, int(sr / 75.0))  # ~75 Hz
+        win_len = max(max_lag * 2, int(sr * 0.04))  # 40ms
+        hop_len = max(1, int(sr * 0.02))  # 20ms
+
+        for seg in segments_zh:
+            s_idx = max(0, int(round(float(seg["start"]) * sr)))
+            e_idx = min(len(audio), int(round(float(seg["end"]) * sr)))
+            clip = audio[s_idx:e_idx]
+            if len(clip) < win_len:
+                continue
+            rms_clip = float(np.sqrt(np.mean(clip ** 2)))
+            if rms_clip < 0.008:
+                continue
+            f0_vals: List[float] = []
+            # Lấy mẫu tối đa 25 khung trải đều trong câu để chạy cực nhanh
+            positions = list(range(0, len(clip) - win_len + 1, hop_len))
+            if len(positions) > 25:
+                step = max(1, len(positions) // 25)
+                positions = positions[::step][:25]
+            for pos in positions:
+                frame = clip[pos : pos + win_len]
+                frame = frame - float(np.mean(frame))
+                energy = float(np.dot(frame, frame))
+                if energy < 1e-5:
+                    continue
+                corr = np.correlate(frame, frame, mode="full")[len(frame) - 1 :]
+                r0 = float(corr[0]) + 1e-9
+                seg_corr = corr[min_lag : min(max_lag, len(corr))]
+                if seg_corr.size == 0:
+                    continue
+                peak_rel = int(np.argmax(seg_corr))
+                strength = float(seg_corr[peak_rel]) / r0
+                if strength >= 0.42:
+                    f0 = sr / float(min_lag + peak_rel)
+                    if 75.0 <= f0 <= 330.0:
+                        f0_vals.append(f0)
+            if len(f0_vals) >= 3:
+                med_f0 = float(np.median(f0_vals))
+                seg_id = int(seg.get("id", 0))
+                if med_f0 <= 160.0:
+                    hints[seg_id] = f"giọng trầm/Nam ~{int(round(med_f0))}Hz"
+                elif med_f0 >= 182.0:
+                    hints[seg_id] = f"giọng cao/Nữ ~{int(round(med_f0))}Hz"
+    except Exception:
+        return {}
+    return hints
+
+
 def export_remake_translation_prompts(
     segments_zh: List[Dict[str, Any]],
     out_dir: str | Path,
@@ -260,8 +328,10 @@ def export_remake_translation_prompts(
     overlap_context_lines: int = 3,
     voice_label: str = "",
     base_speed: float = 1.0,
+    multi_speaker: bool = False,
+    voice_hints: Optional[Dict[int, str]] = None,
 ) -> List[Path]:
-    """Xuất prompt dịch Trung -> Việt (Chế độ A) có đo tốc độ giọng thật + 1 file duy nhất nếu <= chunk_size."""
+    """Xuất prompt dịch Trung -> Việt (hỗ trợ cả 1 giọng Review lẫn Đa nhân vật lồng tiếng phim) có đo tốc độ giọng thật."""
     pdir = Path(out_dir) / "prompts_for_gpt"
     pdir.mkdir(parents=True, exist_ok=True)
     for stale_prompt in list(pdir.glob("PROMPT_DICH_*.txt")):
@@ -272,30 +342,79 @@ def export_remake_translation_prompts(
 
     syl_rate = max(2.4, min(6.2, float(syllables_per_sec)))
     style_desc = REMAKE_STYLE_GUIDES.get(str(style or "review_cuon").strip().lower(), REMAKE_STYLE_GUIDES["review_cuon"])
-    mode_instruction = (
-        f"CHẾ ĐỘ A (Transformative Remake / Biên tập lại tự nhiên): Diễn đạt lại mạch lạc như lời kể tiếng Việt nguyên bản, "
-        f"KHÔNG dịch bám sát từng chữ tiếng Trung, giữ khớp hoàn toàn diễn biến hình ảnh.\n{style_desc}"
-        if mode.upper() == "A"
-        else f"Dịch sát nghĩa, tự nhiên, đúng xưng hô.\n{style_desc}"
-    )
+    if multi_speaker:
+        mode_instruction = (
+            "CHẾ ĐỘ LỒNG TIẾNG PHIM ĐA NHÂN VẬT: Chuyển lời thoại sang tiếng Việt tự nhiên như phim lồng tiếng chiếu rạp/Netflix "
+            "(đúng sắc thái cảm xúc, đúng xưng hô theo vai vế nhân vật, khớp khẩu hình/khung giây). "
+            f"KHÔNG dịch Hán Việt cứng.\n{style_desc}"
+        )
+    elif mode.upper() == "A":
+        mode_instruction = (
+            f"CHẾ ĐỘ A (Transformative Remake / Biên tập lại tự nhiên): Diễn đạt lại mạch lạc như lời kể tiếng Việt nguyên bản, "
+            f"KHÔNG dịch bám sát từng chữ tiếng Trung, giữ khớp hoàn toàn diễn biến hình ảnh.\n{style_desc}"
+        )
+    else:
+        mode_instruction = f"Dịch sát nghĩa, tự nhiên, đúng xưng hô.\n{style_desc}"
 
     n = len(segments_zh)
     eff_chunk = max(20, int(chunk_size))
     total_chunks = (n + eff_chunk - 1) // eff_chunk
-    voice_note = f" (đã đo thực tế trên giọng '{voice_label}' tốc độ {base_speed:.2f}x ≈ {syl_rate:.2f} âm tiết/giây)" if voice_label else f" (tốc độ đọc chuẩn ≈ {syl_rate:.2f} âm tiết/giây)"
+    voice_note = (
+        f" (đã đo thực tế trên giọng '{voice_label}' tốc độ {base_speed:.2f}x ≈ {syl_rate:.2f} âm tiết/giây)"
+        if voice_label
+        else f" (tốc độ đọc chuẩn ≈ {syl_rate:.2f} âm tiết/giây)"
+    )
+    hints_map = voice_hints or {}
+
+    multi_speaker_rules = ""
+    if multi_speaker:
+        multi_speaker_rules = """
+QUY TẮC PHÂN VAI ĐA NHÂN VẬT (BẮT BUỘC KHI LỒNG TIẾNG NHIỀU NGƯỜI):
+- Đọc toàn bộ mạch hội thoại (kết hợp gợi ý cao độ giọng gốc nếu có) để nhận diện rõ từng nhân vật đang nói và giữ ĐÚNG MÃ VAI xuyên suốt cả phim (kể cả khi chia nhiều phần).
+- Gắn ĐÚNG 1 mã vai viết hoa không dấu ở ĐẦU MỖI CÂU THOẠI (tool sẽ tự tách để chọn giọng lồng tiếng và tự xóa mã vai khi hiện phụ đề cho khán giả):
+  + `[NAM1]`     : Nam chính (giọng nam sáng, mạnh — mặc định Hải Đăng)
+  + `[NU1]`      : Nữ chính (giọng nữ tự nhiên — mặc định Ngọc Huyền)
+  + `[NAM2]`     : Nam phụ / phản diện / đối lập (giọng nam trầm — mặc định Quang Sơn)
+  + `[NU2]`      : Nữ phụ (giọng nữ khác màu — mặc định Trúc Ly)
+  + `[GIA]`      : Người lớn tuổi / sếp lớn / bố mẹ (mặc định Thiền Tâm Đức; nếu là bà/mẹ lớn tuổi hãy thêm `[CAST_GIA: Thục Đoan]` ở đầu file)
+  + `[HAI]`      : Nhân vật hài / thanh niên trẻ nghịch (mặc định Adam bựa)
+  + `[NARRATOR]` : Người dẫn chuyện / lời thuyết minh ngoài cảnh (nếu có)
+- Nếu cần thêm vai riêng hoặc đổi giọng cho vai nào, khai báo ở đầu file (ngay trên block số 1) bằng thẻ `[CAST_TENVAI: Tên Giọng]` (ví dụ `[CAST_NAM3: Thanh Bình]`, `[CAST_GIA: Thục Đoan]`).
+- CẤM viết chú thích hành động kiểu `(cười lớn)` hoặc `(thở dài)` trong câu thoại vì AI sẽ đọc to thành tiếng!
+
+VÍ DỤ ĐỊNH DẠNG SRT ĐA NHÂN VẬT CHUẨN:
+```srt
+[CAST_NAM1: Hải Đăng]
+[CAST_NU1: Ngọc Huyền]
+[CAST_NAM2: Quang Sơn]
+
+1
+00:00:01,000 --> 00:00:03,200
+[NAM1] Cô chạy đi đâu giữa đêm thế này?
+
+2
+00:00:03,400 --> 00:00:05,500
+[NU1] Anh buông tôi ra, đừng đi theo nữa!
+
+3
+00:00:05,800 --> 00:00:08,000
+[NAM2] Đứng lại ngay, cảnh sát đây!
+```
+"""
 
     for ci in range(total_chunks):
         start_idx = ci * eff_chunk
         end_idx = min(n, (ci + 1) * eff_chunk)
         sub = segments_zh[start_idx:end_idx]
 
-        # Nếu có từ 2 phần trở lên, nhúng 3 câu cuối của phần trước làm ngữ cảnh xưng hô (KHÔNG dịch lại)
+        # Nếu có từ 2 phần trở lên, nhúng 3 câu cuối của phần trước làm ngữ cảnh xưng hô & mã vai (KHÔNG dịch lại)
         context_block = ""
         if ci > 0 and overlap_context_lines > 0:
             prev_ctx = segments_zh[max(0, start_idx - overlap_context_lines) : start_idx]
             ctx_lines = [f"  #{s['id']} [{fmt_srt_time(s['start'])}]: {s['text']}" for s in prev_ctx]
+            extra_role_note = " & MÃ VAI [NAM1]/[NU1]..." if multi_speaker else ""
             context_block = (
-                "--- NGỮ CẢNH CUỐI PHẦN TRƯỚC (CHỈ ĐỌC ĐỂ GIỮ ĐÚNG XƯNG HÔ & MẠCH CHUYỆN — KHÔNG DỊCH LẠI) ---\n"
+                f"--- NGỮ CẢNH CUỐI PHẦN TRƯỚC (CHỈ ĐỌC ĐỂ GIỮ ĐÚNG XƯNG HÔ{extra_role_note} — KHÔNG DỊCH LẠI) ---\n"
                 + "\n".join(ctx_lines)
                 + "\n\n"
             )
@@ -306,7 +425,6 @@ def export_remake_translation_prompts(
             s_t = float(seg["start"])
             e_t = float(seg["end"])
             raw_dur = max(0.45, e_t - s_t)
-            # Tính khoảng trống thực tế tới câu sau (mượn tối đa +1.6s khoảng lặng tự nhiên để câu Việt mượt)
             if g_idx + 1 < n:
                 gap_to_next = float(segments_zh[g_idx + 1]["start"]) - s_t - 0.10
                 avail_slot = max(raw_dur, min(raw_dur + 1.6, gap_to_next))
@@ -314,14 +432,15 @@ def export_remake_translation_prompts(
                 avail_slot = raw_dur + 0.6
             avail_slot = max(0.50, avail_slot)
 
-            # Trừ overhead khởi động (~0.16s) + biên an toàn để đọc ở tốc độ 1.0x KHÔNG cần tua nhanh giật cục
             net_sec = max(0.32, avail_slot - float(overhead_sec))
             max_words = max(3, int(round(net_sec * syl_rate * 0.94)))
             ideal_low = max(2, int(round(max_words * 0.72)))
             ideal_high = max(ideal_low, int(round(max_words * 0.90)))
+            hint_str = hints_map.get(int(seg.get("id", 0)), "")
+            hint_part = f"{hint_str} | " if (multi_speaker and hint_str) else ""
             srt_lines.append(
                 f"{seg['id']}\n"
-                f"{fmt_srt_time(s_t)} --> {fmt_srt_time(e_t)}   [khung {avail_slot:.1f}s | đẹp {ideal_low}-{ideal_high} từ Việt, tối đa {max_words} từ]\n"
+                f"{fmt_srt_time(s_t)} --> {fmt_srt_time(e_t)}   [{hint_part}khung {avail_slot:.1f}s | đẹp {ideal_low}-{ideal_high} từ Việt, tối đa {max_words} từ]\n"
                 f"{seg['text']}\n"
             )
 
@@ -345,12 +464,12 @@ def export_remake_translation_prompts(
             else ""
         )
 
-        prompt = f"""Vai trò: biên kịch Việt hóa video chuyên nghiệp (Trung -> Việt · {part_header}).
+        prompt = f"""Vai trò: biên kịch Việt hóa & đạo diễn lồng tiếng video chuyên nghiệp (Trung -> Việt · {part_header}).
 {mode_instruction}
-
+{multi_speaker_rules}
 YÊU CẦU BẮT BUỘC VỀ NHỊP ĐỌC TIẾNG VIỆT{voice_note}:
-1. Giữ NGUYÊN số thứ tự và dòng timestamp `HH:MM:SS,mmm --> HH:MM:SS,mmm` (XÓA sạch phần ghi chú `[khung ...]` bên cạnh timestamp khi trả lời).
-2. TUÂN THỦ CHẶT SỐ TỪ TIẾNG VIỆT (ÂM TIẾT) GHI TRONG NGOẶC `[đẹp X-Y từ Việt, tối đa Z từ]`:
+1. Giữ NGUYÊN số thứ tự và dòng timestamp `HH:MM:SS,mmm --> HH:MM:SS,mmm` (XÓA sạch phần ghi chú `[...]` bên cạnh timestamp khi trả lời).
+2. TUÂN THỦ CHẶT SỐ TỪ TIẾNG VIỆT (ÂM TIẾT) GHI TRONG NGOẶC `[đẹp X-Y từ Việt, tối đa Z từ]` (không tính thẻ vai `[NAM1]`/`[NU1]` vào số từ):
    - Mỗi từ tiếng Việt (1 âm tiết) tốn ~{1.0 / syl_rate:.2f}s; mỗi dấu phẩy/chấm tạo nhịp nghỉ tương đương ~1 từ.
    - Nếu câu gốc tiếng Trung nói quá dày chữ -> HÃY TÓM GỌN Ý cho vừa khung `đẹp X-Y từ` để giọng đọc Việt trôi mượt ở tốc độ đồng đều, KHÔNG bị tua nhanh giật cục!
    - Nếu câu ngắn dư thời gian -> viết tự nhiên, KHÔNG cố bôi dài.
@@ -365,7 +484,8 @@ YÊU CẦU BẮT BUỘC VỀ NHỊP ĐỌC TIẾNG VIỆT{voice_note}:
         fp.write_text(prompt, encoding="utf-8")
         paths.append(fp)
 
-    print(f"[GPT BRIDGE] Đã xuất {len(paths)} file prompt dịch ({'1 file trọn bộ' if total_chunks == 1 else f'{total_chunks} phần có ngữ cảnh nối'}) tại: {pdir}")
+    mode_lbl = "Đa nhân vật" if multi_speaker else "1 giọng"
+    print(f"[GPT BRIDGE] Đã xuất {len(paths)} file prompt dịch [{mode_lbl}] ({'1 file trọn bộ' if total_chunks == 1 else f'{total_chunks} phần có ngữ cảnh nối'}) tại: {pdir}")
     return paths
 
 

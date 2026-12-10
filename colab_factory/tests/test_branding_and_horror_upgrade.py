@@ -698,3 +698,98 @@ def test_nb01_hardsub_blur_bottom_actually_blurs_16x9_inside_9x16_plus_shorts_su
     assert std_blurred < std_unblurred * 0.35, (
         f"blur_bottom failed to blur 16:9 hardsub inside 9:16! unblurred std={std_unblurred:.1f}, blurred std={std_blurred:.1f}"
     )
+
+
+def test_nb01_multispeaker_f0_hints_prompt_and_role_dubbing_with_per_line_cache(tmp_path: Path):
+    import numpy as np
+    import soundfile as sf
+    from studio_core import tts_vieneu
+    from studio_core.gpt_bridge import estimate_segment_voice_hints, export_remake_translation_prompts
+
+    # 1. Verify acoustic F0 pitch hints distinguish low (125Hz Nam) vs high (235Hz Nữ)
+    sr = 16000
+    t = np.linspace(0, 1.2, int(sr * 1.2), endpoint=False, dtype=np.float32)
+    male_wave = 0.5 * np.sin(2 * np.pi * 125.0 * t) + 0.2 * np.sin(2 * np.pi * 250.0 * t)
+    female_wave = 0.5 * np.sin(2 * np.pi * 235.0 * t) + 0.2 * np.sin(2 * np.pi * 470.0 * t)
+    two_spk_wav = tmp_path / "two_spk_16k.wav"
+    sf.write(str(two_spk_wav), np.concatenate([male_wave, female_wave]), sr, subtype="PCM_16")
+    zh_segs = [
+        {"id": 1, "start": 0.05, "end": 1.15, "text": "你去哪儿？"},
+        {"id": 2, "start": 1.25, "end": 2.35, "text": "别管我！"},
+    ]
+    hints = estimate_segment_voice_hints(two_spk_wav, zh_segs)
+    assert "Nam" in hints.get(1, ""), f"Expected Nam hint for 125Hz, got {hints}"
+    assert "Nữ" in hints.get(2, ""), f"Expected Nữ hint for 235Hz, got {hints}"
+
+    p_files = export_remake_translation_prompts(
+        zh_segs, tmp_path / "ms_prompts", multi_speaker=True, voice_hints=hints
+    )
+    ptxt = p_files[0].read_text(encoding="utf-8")
+    assert "QUY TẮC PHÂN VAI ĐA NHÂN VẬT" in ptxt
+    assert "[NAM1]" in ptxt and "[NU1]" in ptxt and "[CAST_GIA: Thục Đoan]" in ptxt
+    assert "giọng trầm/Nam" in ptxt and "giọng cao/Nữ" in ptxt
+
+    # 2. End-to-end NB01 multi-speaker dubbing + dynamic [CAST_*] + clean subtitles + 1-line edit cache reuse!
+    ws = init_test_workspace(tmp_path)
+    CountingMockTTS.calls.clear()
+    env = {"ROOT": ws, "HW": {"cuda": False, "nvenc": False}}
+    exec_notebook_cell(
+        "NB01*.ipynb",
+        "Cấu hình Job Remake",
+        env,
+        {
+            "MULTI_SPEAKER_MODE = False": "MULTI_SPEAKER_MODE = True",
+            'ASPECT_RATIO = "9:16"': 'ASPECT_RATIO = "16:9"',
+        },
+    )
+    try:
+        job = env["JOB_DIR"]
+        src_video = make_test_mp4(job / "input.mp4", seconds=6.0, color=(40, 60, 90))
+        env["CKPT"].set_meta("source_video", str(src_video))
+        srt_p = job / "translated_vi.srt"
+        srt_p.write_text(
+            "[CAST_GIA: Thục Đoan]\n"
+            "[CAST_BOSS: Minh Đức]\n\n"
+            "1\n00:00:00,000 --> 00:00:01,200\n[NAM1] Cô chạy đi đâu giữa đêm?\n\n"
+            "2\n00:00:01,400 --> 00:00:02,600\n[NU1] Anh buông tôi ra ngay!\n\n"
+            "3\n00:00:02,800 --> 00:00:04,000\n[GIA] Các cháu đừng cãi nhau nữa.\n\n"
+            "4\n00:00:04,200 --> 00:00:05,400\n[BOSS] Đưa hồ sơ cho tôi.\n",
+            encoding="utf-8",
+        )
+        with patch.object(tts_vieneu, "VieNeuEngine", CountingMockTTS):
+            exec_notebook_cell("NB01*.ipynb", "Bước 2: Lồng Tiếng Việt", env)
+            exec_notebook_cell("NB01*.ipynb", "Bước 3: Thay Nhạc Nền Sạch", env)
+
+        voices_called = {v for v, _ in CountingMockTTS.calls}
+        assert voices_called == {"Hải Đăng", "Ngọc Huyền", "Thục Đoan", "Minh Đức"}, f"Got voices: {voices_called}"
+
+        # Subtitles MUST be completely clean (zero [NAM1]/[NU1]/[GIA]/[BOSS] tags!)
+        sub_texts = [s["text"] for s in env["aligned_subs"]]
+        assert sub_texts == [
+            "Cô chạy đi đâu giữa đêm?",
+            "Anh buông tôi ra ngay!",
+            "Các cháu đừng cãi nhau nữa.",
+            "Đưa hồ sơ cho tôi.",
+        ]
+        srt_out = (job / f"{env['JOB_NAME']}_sub_vi.srt").read_text(encoding="utf-8")
+        assert "[NAM1]" not in srt_out and "[NU1]" not in srt_out and "[BOSS]" not in srt_out
+        assert full_decode_ok(env["out_mp4"])[0]
+
+        # 3. Fix ONLY line 1 role ([NAM1] -> [NAM2]) -> ONLY 1 line re-synthesized (3 unchanged lines hit cache!)
+        CountingMockTTS.calls.clear()
+        srt_p.write_text(
+            "[CAST_GIA: Thục Đoan]\n"
+            "[CAST_BOSS: Minh Đức]\n\n"
+            "1\n00:00:00,000 --> 00:00:01,200\n[NAM2] Cô chạy đi đâu giữa đêm?\n\n"
+            "2\n00:00:01,400 --> 00:00:02,600\n[NU1] Anh buông tôi ra ngay!\n\n"
+            "3\n00:00:02,800 --> 00:00:04,000\n[GIA] Các cháu đừng cãi nhau nữa.\n\n"
+            "4\n00:00:04,200 --> 00:00:05,400\n[BOSS] Đưa hồ sơ cho tôi.\n",
+            encoding="utf-8",
+        )
+        with patch.object(tts_vieneu, "VieNeuEngine", CountingMockTTS):
+            exec_notebook_cell("NB01*.ipynb", "Bước 2: Lồng Tiếng Việt", env)
+
+        assert len(CountingMockTTS.calls) == 1, f"Expected ONLY 1 re-synthesized line, got {CountingMockTTS.calls}"
+        assert CountingMockTTS.calls[0] == ("Quang Sơn", "Cô chạy đi đâu giữa đêm?")
+    finally:
+        env["CKPT"].release_lock()

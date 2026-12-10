@@ -37,6 +37,8 @@ DIRECTIVE_RE = re.compile(
     r")\s*:\s*(.*?)\]$",
     re.IGNORECASE,
 )
+CAST_DIRECTIVE_RE = re.compile(r"^\[CAST_([A-Za-z0-9_]+)\s*:\s*(.*?)\]$", re.IGNORECASE)
+SPEAKER_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9_]+)\]\s*(.+)$")
 
 _DIRECTIVE_KEY_MAP = {
     "thumb": "thumb_headline",
@@ -118,7 +120,7 @@ _DIRECTIVE_KEY_MAP = {
 
 
 def extract_script_directives(script_text: str) -> Dict[str, str]:
-    """Đọc toàn bộ các thẻ cấu hình đầu file ([THUMB:...], [NARRATOR:...], [MUSIC:...], [TITLE:...], ...)."""
+    """Đọc toàn bộ các thẻ cấu hình đầu file ([THUMB:...], [NARRATOR:...], [CAST_NAM1:...], [TITLE:...], ...)."""
     out: Dict[str, str] = {}
     for raw_line in script_text.splitlines():
         line = raw_line.strip()
@@ -132,7 +134,30 @@ def extract_script_directives(script_text: str) -> Dict[str, str]:
                 val = val[1:-1].strip()
             if norm_k:
                 out[norm_k] = val
+            continue
+        cm = CAST_DIRECTIVE_RE.match(line)
+        if cm:
+            role_k = f"cast_{cm.group(1).strip().lower()}"
+            val = cm.group(2).strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1].strip()
+            if val:
+                out[role_k] = val
     return out
+
+
+def extract_speaker_and_text(raw_text: str, default_role: str = "narrator") -> Tuple[str, str]:
+    """Tách thẻ vai nhân vật đầu câu thoại Remake (vd '[NAM1] Anh đi đâu?' -> ('nam1', 'Anh đi đâu?'))."""
+    s = str(raw_text or "").strip()
+    role = str(default_role or "narrator").strip().lower()
+    m = SPEAKER_PREFIX_RE.match(s)
+    if m:
+        role = m.group(1).strip().lower()
+        s = m.group(2).strip()
+    # Loại bỏ ký tự Markdown thừa nếu ChatGPT có lỡ sinh ra
+    s = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", s)
+    s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", s)
+    return role, re.sub(r"\s+", " ", s).strip()
 
 
 def _parse_bool_directive(val: str, default: bool) -> bool:
@@ -666,7 +691,7 @@ def parse_srt(srt_text: str) -> List[Dict[str, Any]]:
             continue
         start = _to_sec(*ts_match.groups()[:4])
         end = _to_sec(*ts_match.groups()[4:])
-        text_lines = [ln for ln in lines[ts_idx + 1 :] if not DIRECTIVE_RE.match(ln)]
+        text_lines = [ln for ln in lines[ts_idx + 1 :] if not DIRECTIVE_RE.match(ln) and not CAST_DIRECTIVE_RE.match(ln)]
         text = " ".join(text_lines).strip()
         if text:
             segments.append({"id": len(segments) + 1, "start": start, "end": end, "text": text})
