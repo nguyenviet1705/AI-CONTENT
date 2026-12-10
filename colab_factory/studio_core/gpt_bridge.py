@@ -234,6 +234,8 @@ def merge_micro_zh_segments(
     min_dur: float = 0.65,
     max_gap: float = 0.18,
     max_merged_dur: float = 4.8,
+    *,
+    require_same_speaker: bool = False,
 ) -> List[Dict[str, Any]]:
     """Gộp các mảnh Whisper tiếng Trung quá vụn (<0.65s, cách nhau <0.18s) thành câu liền mạch dễ dịch mượt."""
     if len(segments_zh) <= 1:
@@ -251,11 +253,19 @@ def merge_micro_zh_segments(
             cur_dur = e_t - s_t
             gap = s_t - float(prev["end"])
             combined_dur = e_t - float(prev["start"])
-            if (prev_dur < min_dur or cur_dur < min_dur) and gap <= max_gap and combined_dur <= max_merged_dur:
+            same_speaker = (
+                prev.get("speaker_status") == seg.get("speaker_status") == "single"
+                and prev["speaker_ids"] == seg["speaker_ids"]
+            )
+            if (
+                (prev_dur < min_dur or cur_dur < min_dur)
+                and gap <= max_gap and combined_dur <= max_merged_dur
+                and (not require_same_speaker or same_speaker)
+            ):
                 prev["end"] = round(e_t, 3)
                 prev["text"] = f"{prev['text']} {txt}".strip()
                 continue
-        merged.append({"id": len(merged) + 1, "start": round(s_t, 3), "end": round(e_t, 3), "text": txt})
+        merged.append({**seg, "id": len(merged) + 1, "start": round(s_t, 3), "end": round(e_t, 3), "text": txt})
     return merged
 
 
@@ -327,6 +337,18 @@ def estimate_segment_voice_hints(
     return hints
 
 
+def _speaker_prompt_hint(segment: Dict[str, Any]) -> str:
+    status = segment.get("speaker_status")
+    speakers = ", ".join(segment.get("speaker_ids", []))
+    if status == "single" and speakers:
+        return f"Nemotron {speakers}"
+    if status == "ambiguous" and speakers:
+        return f"CẦN RÀ VAI: nhiều người trong block ({speakers})"
+    if status == "unknown":
+        return "CẦN RÀ VAI: chưa xác định người nói"
+    return ""
+
+
 def export_remake_translation_prompts(
     segments_zh: List[Dict[str, Any]],
     out_dir: str | Path,
@@ -380,18 +402,27 @@ def export_remake_translation_prompts(
     if multi_speaker:
         role_example_block = """
 QUY TẮC PHÂN VAI ĐA NHÂN VẬT (BẮT BUỘC KHI LỒNG TIẾNG NHIỀU NGƯỜI):
-- Đọc toàn bộ mạch hội thoại (kết hợp gợi ý cao độ giọng gốc nếu có) để nhận diện rõ từng nhân vật đang nói và giữ ĐÚNG MÃ VAI xuyên suốt cả phim (kể cả khi chia nhiều phần).
+- Lập bảng vai riêng cho video hiện tại. Nếu có mã `SPEAKER_00`, `SPEAKER_01` từ Nemotron, dùng chúng để nối các lượt nói của cùng người, rồi đối chiếu nội dung để gán mã vai. Dùng mã Nemotron trong phạm vi video hiện tại. Xác định tên, giới tính và độ tuổi nhân vật theo nội dung phim khi có căn cứ.
+- Nếu đầu vào chỉ có chữ, suy luận theo lời tự giới thiệu, xưng hô và mạch hỏi–đáp. Cao độ, nếu có, chỉ là gợi ý phụ. Với video chia phần, dùng lại bảng vai và xưng hô của các phần trước trong cùng cuộc trò chuyện.
+- Khi độ tuổi nhân vật rõ, ưu tiên mã giọng theo nhóm tuổi kể cả với vai chính. Nếu chưa rõ độ tuổi, dùng mã nam/nữ thông thường dựa vào nhân vật và ngữ cảnh.
 - Gắn ĐÚNG 1 mã vai viết hoa KHÔNG DẤU, KHÔNG DẤU CÁCH, KHÔNG DẤU HAI CHẤM `:` ở đầu câu thoại (đúng cú pháp `[NAM1] Câu thoại` — CẤM viết `[NAM1]:` hay `[NAM 1]`):
   + `[NAM1]`     : Nam chính (mặc định Hải Đăng)
   + `[NU1]`      : Nữ chính (mặc định Ngọc Huyền)
   + `[NAM2]`     : Nam phụ / phản diện / đối lập (mặc định Quang Sơn)
   + `[NU2]`      : Nữ phụ (mặc định Trúc Ly)
-  + `[GIA]`      : Người lớn tuổi / trưởng lão / bố mẹ (mặc định Thiền Tâm Đức; nếu là bà/mẹ lớn tuổi thêm `[CAST_GIA: Thục Đoan]` ở đầu file)
-  + `[HAI]`      : Nhân vật hài / thanh niên trẻ (mặc định Adam bựa)
+  + `[NAM_TRE]`  : Nam trẻ (mặc định Minh Triết)
+  + `[NU_TRE]`   : Nữ trẻ (mặc định Mai Anh)
+  + `[NAM_GIA]`  : Nam lớn tuổi (mặc định Thiền Tâm Đức)
+  + `[NU_GIA]`   : Nữ lớn tuổi (mặc định Thục Đoan)
+  + `[HAI]`      : Nhân vật hài (mặc định Adam bựa)
   + `[WHISPER]`  : Lời thì thầm lạnh sát tai / giọng thực thể kinh dị (tự áp hiệu ứng thì thầm!)
   + `[RADIO]`    : Giọng qua điện thoại / bộ đàm / băng ghi âm (tự áp hiệu ứng radio!)
   + `[NARRATOR]` : Người dẫn chuyện / lời thuyết minh ngoài cảnh
-- Nếu cần thêm vai riêng hoặc đổi giọng cho vai nào, khai báo ở đầu file (ngay trên block số 1) bằng `[CAST_TENVAI: Tên Giọng]` (vd `[CAST_NAM3: Thanh Bình]`, `[CAST_GIA: Thục Đoan]`).
+- Mỗi nhân vật cần mã vai riêng, kể cả khi có cùng nhóm tuổi và giới tính. Nếu cần thêm vai hoặc đổi giọng, khai báo ở đầu phần hiện tại, trước block đầu tiên, bằng `[CAST_TENVAI: Tên Giọng]` (vd `[CAST_NAM_TRE2: Hải Đăng]`, `[CAST_NU_GIA: Thục Đoan]`). Các phần sau chỉ khai báo mã mới xuất hiện. Khi tiếp tục bản dịch cũ đã dùng `[GIA]` hoặc `[CAST_GIA: Thục Đoan]`, giữ mã vai và giọng đã chốt.
+
+RÀ SOÁT VAI TRƯỚC KHI XUẤT SRT
+- Rà lại từng câu theo mã người nói nếu có, bảng vai của video, lời tự giới thiệu, xưng hô và lượt hỏi–đáp. Phân biệt người đang nói với người được gọi tên, giữ mã vai nhất quán qua các cảnh và sửa khi có căn cứ rõ. Nếu cùng một giọng gốc lồng nhiều nhân vật, dùng ngữ cảnh để giữ đúng mã của từng nhân vật.
+- Với block còn mơ hồ, nói chồng hoặc có dấu hiệu đổi người giữa block, giữ một mã cho mỗi block và liệt kê các câu cần nghe lại ở ngoài khối mã, kèm số block và timestamp. Giữ nguyên số thứ tự và timestamp trong SRT. Chỉ ghi dòng `Cần nghe lại: #... (HH:MM:SS,mmm) ...` nếu có câu cần rà.
 
 VÍ DỤ ĐỊNH DẠNG SRT ĐA NHÂN VẬT CHUẨN:
 ```srt
@@ -447,7 +478,11 @@ Không một bóng người, nhưng dưới nền gạch lại in hai dấu châ
         context_block = ""
         if ci > 0 and overlap_context_lines > 0:
             prev_ctx = segments_zh[max(0, start_idx - overlap_context_lines) : start_idx]
-            ctx_lines = [f"  #{s['id']} [{fmt_srt_time(s['start'])}]: {s['text']}" for s in prev_ctx]
+            ctx_lines = []
+            for segment in prev_ctx:
+                speaker_hint = _speaker_prompt_hint(segment) if multi_speaker else ""
+                speaker_note = f" [{speaker_hint}]" if speaker_hint else ""
+                ctx_lines.append(f"  #{segment['id']} [{fmt_srt_time(segment['start'])}]{speaker_note}: {segment['text']}")
             extra_role_note = " & MÃ VAI [NAM1]/[NU1]..." if multi_speaker else ""
             context_block = (
                 f"--- NGỮ CẢNH CUỐI PHẦN TRƯỚC (CHỈ ĐỌC ĐỂ GIỮ ĐÚNG XƯNG HÔ{extra_role_note} — KHÔNG DỊCH LẠI) ---\n"
@@ -472,7 +507,7 @@ Không một bóng người, nhưng dưới nền gạch lại in hai dấu châ
             max_words = max(3, int(round(net_sec * syl_rate * 0.94)))
             ideal_low = max(2, int(round(max_words * 0.72)))
             ideal_high = max(ideal_low, int(round(max_words * 0.90)))
-            hint_str = hints_map.get(int(seg.get("id", 0)), "")
+            hint_str = _speaker_prompt_hint(seg) or hints_map.get(int(seg.get("id", 0)), "")
             hint_part = f"{hint_str} | " if (multi_speaker and hint_str) else ""
             srt_lines.append(
                 f"{seg['id']}\n"
@@ -500,10 +535,11 @@ Không một bóng người, nhưng dưới nền gạch lại in hai dấu châ
             else ""
         )
         part_roster_note = (
-            "\n7. Ở cuối câu trả lời (BÊN NGOÀI khối ```srt```), ghi thêm đúng 1 dòng chốt bảng vai đang dùng để phần sau không bị nhầm nhân vật (vd: `Bảng vai: NAM1=..., NU1=..., NAM2=...`)."
+            "\n7. Ngoài khối SRT, ghi một dòng bảng vai của video để dùng ở phần sau (vd: `Bảng vai: SPEAKER_00 → NAM1 → Tạ Sơn`). Nếu thiếu mã người nói, ghi mã vai và tên hoặc mô tả nhân vật."
             if (multi_speaker and total_chunks > 1 and ci < total_chunks - 1)
             else ""
         )
+        review_note = " Sau khối mã, thêm dòng cần nghe lại nếu có theo mục rà soát vai." if multi_speaker else ""
 
         prompt = f"""Vai trò: biên kịch Việt hóa & đạo diễn lồng tiếng video chuyên nghiệp (Trung -> Việt · {part_header}).
 {mode_instruction}
@@ -519,7 +555,7 @@ YÊU CẦU BẮT BUỘC VỀ NHỊP ĐỌC TIẾNG VIỆT{voice_note}:
    - Nếu gặp block CHỈ là tiếng hét/rên/khóc/thở gấp đơn lẻ không có lời thoại (`啊！`, `啊啊啊`, `呃...`, `嗯...`, `哈哈`) -> BỎ HẲN block đó không dịch để hệ thống tự giữ nguyên tiếng hét/cảm xúc gốc của phim (không để AI đọc chữ "Á!" giả tạo)!
    - Toàn bộ câu thoại thật TUYỆT ĐỐI không được bỏ sót hay tóm tắt.
 4. Chuẩn hóa số/đơn vị sang cách đọc tiếng Việt dễ nghe cho AI đọc (vd: `100万` -> `một triệu`, `30%` -> `ba mươi phần trăm`). CẤM sót chữ tiếng Trung, CẤM Markdown (`**`, `*`), CẤM ghi chú diễn xuất trong ngoặc `(cười lớn)`, `(thở dài)` vì AI sẽ đọc to thành tiếng!
-5. Trả về DUY NHẤT nội dung định dạng SRT chuẩn trong 1 khối mã ```srt ... ``` để tôi lưu thành file {out_name_hint}.{optional_header_tip}{part_roster_note}
+5. Đặt toàn bộ nội dung SRT chuẩn trong 1 khối mã ```srt ... ``` để tôi lưu thành file {out_name_hint}.{review_note}{optional_header_tip}{part_roster_note}
 
 {context_block}--- BẢN GỐC TIẾNG TRUNG ---
 {''.join(srt_lines)}

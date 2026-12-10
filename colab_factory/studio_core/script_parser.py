@@ -750,7 +750,9 @@ def write_srt(segments: List[Dict[str, Any]], out_path: str | Path) -> Path:
 
 def parse_srt(srt_text: str) -> List[Dict[str, Any]]:
     """Đọc file .srt (chấp nhận cả khi người dùng copy-paste từ ChatGPT có dính ```srt)."""
-    cleaned = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", srt_text.strip(), flags=re.MULTILINE)
+    fenced = re.findall(r"^```(?:srt)?[ \t]*\r?\n(.*?)^```[ \t]*\r?$", srt_text, flags=re.MULTILINE | re.DOTALL | re.IGNORECASE)
+    # Bảng vai và ghi chú cần nghe lại nằm ngoài khối SRT, kể cả khi liền ngay sau dấu ```.
+    cleaned = "\n\n".join(fenced) if fenced else re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", srt_text.strip(), flags=re.MULTILINE)
     time_re = re.compile(
         r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
     )

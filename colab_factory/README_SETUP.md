@@ -20,6 +20,12 @@ Hệ thống này được thiết kế tối ưu cho **Google Colab Free (GPU T
    - **Ưu tiên #3 (Audio truyện bình thường):** `notebooks/NB03_Audiobook_Story_Factory.ipynb`
 4. Trong mỗi Notebook trên Colab, luôn chọn **Runtime → Change runtime type → T4 GPU** trước khi bấm chạy.
 
+### Lồng tiếng đa nhân vật trong NB01
+
+Bật `MULTI_SPEAKER_MODE` và giữ `USE_NEMOTRON_DIARIZATION` ở trạng thái bật. Bước 1 chạy Nemotron-3 trên CPU để gán mã người nói riêng cho từng video, tối đa 8 người mỗi lượt phân tích. Lần đầu, NB01 lấy model GGUF từ `Nemotron-3-Diarization/` ở thư mục gốc nếu đã có bản đúng phiên bản, hoặc tự tải bản NVIDIA vào `assets/models/nemotron3/`. Gói NeMo Speech cho Colab Linux x86-64 cũng tự tải, riêng với môi trường Python đang dùng cho Whisper và VieNeu.
+
+Chọn giọng cho `[NAM_TRE]`, `[NU_TRE]`, `[NAM_GIA]`, `[NU_GIA]` trên form hoặc dùng thẻ đầu SRT như `[CAST_NU_GIA: Thục Đoan]`. Gửi các prompt của cùng video trong cùng cuộc trò chuyện ChatGPT để giữ bảng vai. Lưu nội dung bên trong khối SRT vào file dịch. Dùng dòng **Cần nghe lại** của ChatGPT để đối chiếu các câu chưa rõ người nói với video gốc.
+
 ---
 
 ## 2. Về Kho Nhạc Nền & SFX Sạch (Khi bạn chưa có sẵn)
