@@ -905,3 +905,35 @@ def test_all_notebooks_colab_param_metadata_is_valid_json():
                     json.loads(jsonish)
                     checked += 1
     assert checked >= 50
+
+
+def test_nb01_step1_passes_numpy_float32_to_whisper_bypassing_pyav(tmp_path: Path):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    from studio_core import tts_vieneu  # noqa: F401 - ensure imported before patch.dict(sys.modules)
+
+    ws = init_test_workspace(tmp_path)
+    env = {"ROOT": ws, "HW": {"cuda": False, "nvenc": False}}
+    exec_notebook_cell("NB01*.ipynb", "Cấu hình Job Remake", env)
+    received_inputs = []
+
+    class CaptureWhisper:
+        def __init__(self, *_, **__):
+            pass
+
+        def transcribe(self, audio, *_, **__):
+            received_inputs.append(audio)
+            return ([SimpleNamespace(start=0.0, end=1.2, text="你好")], {})
+
+    try:
+        job = env["JOB_DIR"]
+        make_test_mp4(job / "input.mp4", seconds=1.6, freq=320.0)
+        with patch.dict(sys.modules, {"faster_whisper": SimpleNamespace(WhisperModel=CaptureWhisper)}):
+            exec_notebook_cell("NB01*.ipynb", "Bước 1: Chép lời tiếng Trung", env)
+        assert len(received_inputs) == 1
+        arr = received_inputs[0]
+        assert isinstance(arr, np.ndarray) and arr.dtype == np.float32 and arr.ndim == 1
+        assert len(arr) > 16000
+    finally:
+        env["CKPT"].release_lock()
