@@ -793,3 +793,91 @@ def test_nb01_multispeaker_f0_hints_prompt_and_role_dubbing_with_per_line_cache(
         assert CountingMockTTS.calls[0] == ("Quang Sơn", "Cô chạy đi đâu giữa đêm?")
     finally:
         env["CKPT"].release_lock()
+
+
+def test_nb01_polish_colon_role_cleanup_qa_linter_horror_fx_and_16x9_hook_guard(tmp_path: Path):
+    from studio_core import tts_vieneu
+    from studio_core.gpt_bridge import export_remake_translation_prompts
+    from studio_core.script_parser import extract_speaker_and_text, lint_remake_srt
+    from studio_core.video_renderer import _build_top_hook_filters
+
+    # 1. Tolerant speaker tag parsing: strips accidental colon, hyphen, and internal space
+    assert extract_speaker_and_text("[NAM1]: Cô đi đâu?") == ("nam1", "Cô đi đâu?")
+    assert extract_speaker_and_text("[NAM 1] - Dừng lại ngay!") == ("nam1", "Dừng lại ngay!")
+    assert extract_speaker_and_text("[WHISPER]: Mở cửa đi.") == ("whisper", "Mở cửa đi.")
+
+    # 2. Remake SRT QA linter catches leftover CJK, stage notes, unknown role, and truncation
+    zh_ref = [{"id": i, "start": i * 1.0, "end": i * 1.0 + 0.8, "text": "你好"} for i in range(1, 15)]
+    bad_vi = [
+        {"id": 1, "start": 0.0, "end": 1.0, "text": "[UNKNOWN] Còn chữ 谢谢观看 chưa dịch."},
+        {"id": 2, "start": 1.2, "end": 2.2, "text": "[NAM1] Thật không đấy? (cười lớn)"},
+    ]
+    warns = lint_remake_srt(bad_vi, {"narrator": "Hải Đăng", "nam1": "Hải Đăng"}, segments_zh=zh_ref)
+    w_txt = "\n".join(warns)
+    assert "ít hơn rõ rệt" in w_txt
+    assert "sót chữ tiếng Trung" in w_txt
+    assert "cười lớn" in w_txt
+    assert "unknown" in w_txt
+
+    # 3. Prompts include dedicated kinh_di & tu_tien rules + Whisper hallucination filtering
+    sample_zh = [{"id": 1, "start": 0.0, "end": 2.0, "text": "炼气一层"}]
+    p_kd = export_remake_translation_prompts(sample_zh, tmp_path / "p_kd", style="kinh_di", multi_speaker=True)[0].read_text(encoding="utf-8")
+    p_tt = export_remake_translation_prompts(sample_zh, tmp_path / "p_tt", style="tu_tien", multi_speaker=False)[0].read_text(encoding="utf-8")
+    assert "[WHISPER]" in p_kd and "[RADIO]" in p_kd and "谢谢观看" in p_kd
+    assert "Trúc Cơ" in p_tt and "VÍ DỤ ĐỊNH DẠNG SRT 1 GIỌNG" in p_tt
+
+    # 4. Top hook banner is strictly 9:16-only (NEVER overlays horizontal 16:9 video!)
+    ws = init_test_workspace(tmp_path)
+    assert _build_top_hook_filters("ĐỪNG MỞ CỬA", ws, aspect="16:9") == []
+    assert len(_build_top_hook_filters("ĐỪNG MỞ CỬA", ws, aspect="9:16")) >= 1
+
+    # 5. End-to-end NB01 horror film run: [WHISPER]/[RADIO]/dark_room_fx + horror music bed selection
+    CountingMockTTS.calls.clear()
+    fx_calls = []
+    orig_apply_fx = tts_vieneu.apply_voice_fx
+
+    def spy_apply_fx(*args, **kwargs):
+        fx_calls.append(kwargs)
+        return orig_apply_fx(*args, **kwargs)
+
+    env = {"ROOT": ws, "HW": {"cuda": False, "nvenc": False}}
+    exec_notebook_cell(
+        "NB01*.ipynb",
+        "Cấu hình Job Remake",
+        env,
+        {
+            'TRANSLATION_STYLE = "Review phim cuốn hút (review_cuon)"': 'TRANSLATION_STYLE = "Phim AI kinh dị / Quái đàm (kinh_di)"',
+            'ASPECT_RATIO = "9:16"': 'ASPECT_RATIO = "16:9"',
+        },
+    )
+    try:
+        job = env["JOB_DIR"]
+        src_video = make_test_mp4(job / "input.mp4", seconds=4.5, color=(20, 25, 35))
+        env["CKPT"].set_meta("source_video", str(src_video))
+        (job / "translated_vi.srt").write_text(
+            "[HOOK: KHÔNG ĐƯỢC ĐÈ LÊN 16:9]\n"
+            "[MUSIC: starter_heavy_horror_drone.wav]\n\n"
+            "1\n00:00:00,000 --> 00:00:01,200\nĐêm khuya căn phòng bỗng lạnh toát.\n\n"
+            "2\n00:00:01,400 --> 00:00:02,600\n[WHISPER]: Mở cửa đi.\n\n"
+            "3\n00:00:02,800 --> 00:00:04,000\n[RADIO]: Cảnh báo không được quay đầu.\n",
+            encoding="utf-8",
+        )
+        with patch.object(tts_vieneu, "VieNeuEngine", CountingMockTTS), patch.object(
+            tts_vieneu, "apply_voice_fx", side_effect=spy_apply_fx
+        ):
+            exec_notebook_cell("NB01*.ipynb", "Bước 2: Lồng Tiếng Việt", env)
+            exec_notebook_cell("NB01*.ipynb", "Bước 3: Thay Nhạc Nền Sạch", env)
+
+        assert env["srt_qa_warnings"] == []
+        assert any(c.get("dark_room_fx") is True for c in fx_calls)
+        assert any(c.get("whisper_fx") is True for c in fx_calls)
+        assert any(c.get("radio_fx") is True for c in fx_calls)
+        assert env["clean_music"].name == "starter_heavy_horror_drone.wav"
+        assert [s["text"] for s in env["aligned_subs"]] == [
+            "Đêm khuya căn phòng bỗng lạnh toát.",
+            "Mở cửa đi.",
+            "Cảnh báo không được quay đầu.",
+        ]
+        assert full_decode_ok(env["out_mp4"])[0]
+    finally:
+        env["CKPT"].release_lock()

@@ -201,6 +201,16 @@ Chỉ trả về DUY NHẤT bản kịch bản sạch hoàn chỉnh trong 1 kh�
 
 
 REMAKE_STYLE_GUIDES: Dict[str, str] = {
+    "kinh_di": (
+        "Phong cách PHIM AI KINH DỊ / QUÁI ĐÀM U ÁM: câu ngắn gọn, gãy gọn, lạnh gáy và giàu sức gợi hình/âm thanh, "
+        "xưng hô tự nhiên đời thường Việt Nam, giữ bầu không khí rờn rợn ám ảnh (CẤM văn phong hài hước hay giải thích sáo rỗng). "
+        "Nếu có lời thì thầm sát tai/giọng ma ám có thể gắn `[WHISPER]` đầu câu, đoạn băng ghi âm/điện thoại gắn `[RADIO]` đầu câu."
+    ),
+    "tu_tien": (
+        "Phong cách PHIM / HOẠT HÌNH 3D TU TIÊN · HUYỀN HUYỄN: giữ CHUẨN HÁN VIỆT cho tên riêng, cảnh giới, công pháp, pháp bảo "
+        "(vd: Luyện Khí, Trúc Cơ, Kim Đan, Nguyên Anh, Hóa Thần, Độ Kiếp, Lôi Kiếp, Đan Dược, Tông Môn, Trưởng Lão...), "
+        "nhưng phần lời thoại & dẫn chuyện phải sắc bén, dứt khoát, cuốn hút bằng tiếng Việt tự nhiên (KHÔNG dịch ngô nghê, KHÔNG để phiên âm Pinyin)."
+    ),
     "review_cuon": (
         "Phong cách REVIEW PHIM / KỂ CHUYỆN CUỐN HÚT: câu ngắn gọn, dứt khoát, mở hook gây tò mò, "
         "nhịp kể nhanh gọn kiểu kênh review phim triệu view, dùng ngôn ngữ đời thường Việt Nam hiện đại."
@@ -341,12 +351,13 @@ def export_remake_translation_prompts(
         return paths
 
     syl_rate = max(2.4, min(6.2, float(syllables_per_sec)))
-    style_desc = REMAKE_STYLE_GUIDES.get(str(style or "review_cuon").strip().lower(), REMAKE_STYLE_GUIDES["review_cuon"])
+    style_key = str(style or "review_cuon").strip().lower()
+    style_desc = REMAKE_STYLE_GUIDES.get(style_key, REMAKE_STYLE_GUIDES["review_cuon"])
     if multi_speaker:
         mode_instruction = (
             "CHẾ ĐỘ LỒNG TIẾNG PHIM ĐA NHÂN VẬT: Chuyển lời thoại sang tiếng Việt tự nhiên như phim lồng tiếng chiếu rạp/Netflix "
-            "(đúng sắc thái cảm xúc, đúng xưng hô theo vai vế nhân vật, khớp khẩu hình/khung giây). "
-            f"KHÔNG dịch Hán Việt cứng.\n{style_desc}"
+            "(đúng sắc thái cảm xúc, đúng xưng hô theo vai vế nhân vật, khớp khẩu hình/khung giây).\n"
+            f"{style_desc}"
         )
     elif mode.upper() == "A":
         mode_instruction = (
@@ -366,24 +377,27 @@ def export_remake_translation_prompts(
     )
     hints_map = voice_hints or {}
 
-    multi_speaker_rules = ""
     if multi_speaker:
-        multi_speaker_rules = """
+        role_example_block = """
 QUY TẮC PHÂN VAI ĐA NHÂN VẬT (BẮT BUỘC KHI LỒNG TIẾNG NHIỀU NGƯỜI):
 - Đọc toàn bộ mạch hội thoại (kết hợp gợi ý cao độ giọng gốc nếu có) để nhận diện rõ từng nhân vật đang nói và giữ ĐÚNG MÃ VAI xuyên suốt cả phim (kể cả khi chia nhiều phần).
-- Gắn ĐÚNG 1 mã vai viết hoa không dấu ở ĐẦU MỖI CÂU THOẠI (tool sẽ tự tách để chọn giọng lồng tiếng và tự xóa mã vai khi hiện phụ đề cho khán giả):
-  + `[NAM1]`     : Nam chính (giọng nam sáng, mạnh — mặc định Hải Đăng)
-  + `[NU1]`      : Nữ chính (giọng nữ tự nhiên — mặc định Ngọc Huyền)
-  + `[NAM2]`     : Nam phụ / phản diện / đối lập (giọng nam trầm — mặc định Quang Sơn)
-  + `[NU2]`      : Nữ phụ (giọng nữ khác màu — mặc định Trúc Ly)
-  + `[GIA]`      : Người lớn tuổi / sếp lớn / bố mẹ (mặc định Thiền Tâm Đức; nếu là bà/mẹ lớn tuổi hãy thêm `[CAST_GIA: Thục Đoan]` ở đầu file)
-  + `[HAI]`      : Nhân vật hài / thanh niên trẻ nghịch (mặc định Adam bựa)
-  + `[NARRATOR]` : Người dẫn chuyện / lời thuyết minh ngoài cảnh (nếu có)
-- Nếu cần thêm vai riêng hoặc đổi giọng cho vai nào, khai báo ở đầu file (ngay trên block số 1) bằng thẻ `[CAST_TENVAI: Tên Giọng]` (ví dụ `[CAST_NAM3: Thanh Bình]`, `[CAST_GIA: Thục Đoan]`).
-- CẤM viết chú thích hành động kiểu `(cười lớn)` hoặc `(thở dài)` trong câu thoại vì AI sẽ đọc to thành tiếng!
+- Gắn ĐÚNG 1 mã vai viết hoa KHÔNG DẤU, KHÔNG DẤU CÁCH, KHÔNG DẤU HAI CHẤM `:` ở đầu câu thoại (đúng cú pháp `[NAM1] Câu thoại` — CẤM viết `[NAM1]:` hay `[NAM 1]`):
+  + `[NAM1]`     : Nam chính (mặc định Hải Đăng)
+  + `[NU1]`      : Nữ chính (mặc định Ngọc Huyền)
+  + `[NAM2]`     : Nam phụ / phản diện / đối lập (mặc định Quang Sơn)
+  + `[NU2]`      : Nữ phụ (mặc định Trúc Ly)
+  + `[GIA]`      : Người lớn tuổi / trưởng lão / bố mẹ (mặc định Thiền Tâm Đức; nếu là bà/mẹ lớn tuổi thêm `[CAST_GIA: Thục Đoan]` ở đầu file)
+  + `[HAI]`      : Nhân vật hài / thanh niên trẻ (mặc định Adam bựa)
+  + `[WHISPER]`  : Lời thì thầm lạnh sát tai / giọng thực thể kinh dị (tự áp hiệu ứng thì thầm!)
+  + `[RADIO]`    : Giọng qua điện thoại / bộ đàm / băng ghi âm (tự áp hiệu ứng radio!)
+  + `[NARRATOR]` : Người dẫn chuyện / lời thuyết minh ngoài cảnh
+- Nếu cần thêm vai riêng hoặc đổi giọng cho vai nào, khai báo ở đầu file (ngay trên block số 1) bằng `[CAST_TENVAI: Tên Giọng]` (vd `[CAST_NAM3: Thanh Bình]`, `[CAST_GIA: Thục Đoan]`).
 
 VÍ DỤ ĐỊNH DẠNG SRT ĐA NHÂN VẬT CHUẨN:
 ```srt
+[TITLE: Tiêu đề hấp dẫn của video]
+[DESCRIPTION: 2 câu mô tả ngắn chuẩn đăng YouTube trên cùng 1 dòng.]
+[TAGS: tu khoa 1, tu khoa 2, tu khoa 3]
 [CAST_NAM1: Hải Đăng]
 [CAST_NU1: Ngọc Huyền]
 [CAST_NAM2: Quang Sơn]
@@ -398,7 +412,29 @@ VÍ DỤ ĐỊNH DẠNG SRT ĐA NHÂN VẬT CHUẨN:
 
 3
 00:00:05,800 --> 00:00:08,000
-[NAM2] Đứng lại ngay, cảnh sát đây!
+[WHISPER] Đừng quay đầu lại.
+```
+"""
+    else:
+        horror_fx_tip = (
+            "- Riêng với phim kinh dị, bạn vẫn có thể gắn `[WHISPER]` ở đầu câu thì thầm lạnh sát tai hoặc `[RADIO]` ở đầu câu ghi âm/điện thoại (các câu kể bình thường để trống không cần thẻ).\n"
+            if style_key == "kinh_di"
+            else "- KHÔNG gắn bất kỳ thẻ `[...]` nào trong lời thoại.\n"
+        )
+        role_example_block = f"""
+VÍ DỤ ĐỊNH DẠNG SRT 1 GIỌNG CHUẨN:
+{horror_fx_tip}```srt
+[TITLE: Tiêu đề tiếng Việt hấp dẫn của video]
+[DESCRIPTION: 2 câu mô tả ngắn gợi tò mò trên cùng 1 dòng.]
+[TAGS: tu khoa 1, tu khoa 2, tu khoa 3]
+
+1
+00:00:01,000 --> 00:00:03,200
+Nửa đêm trên con hẻm vắng, cánh cửa sắt phòng số bốn tự mở ra.
+
+2
+00:00:03,400 --> 00:00:05,800
+Không một bóng người, nhưng dưới nền gạch lại in hai dấu chân ướt.
 ```
 """
 
@@ -455,26 +491,32 @@ VÍ DỤ ĐỊNH DẠNG SRT ĐA NHÂN VẬT CHUẨN:
             else f"`translated_part_{ci + 1:02d}.srt` (hệ thống tự ghép tất cả các phần)"
         )
         optional_header_tip = (
-            "\n5. (Tùy chọn) Ngay TRÊN block số 1 (cách 1 dòng trống), bạn có thể thêm sẵn:\n"
+            "\n6. (Tùy chọn) Ngay TRÊN block số 1 (cách 1 dòng trống), bạn có thể thêm sẵn:\n"
             "   [TITLE: Tiêu đề video tiếng Việt cực cuốn]\n"
-            "   [HOOK: 4-6 CHỮ IN HOA GÂY TÒ MÒ TRÊN ĐẦU VIDEO 9:16]\n"
+            "   [HOOK: 4-6 CHỮ IN HOA GÂY TÒ MÒ]   (chỉ dùng khi xuất video dọc 9:16; video ngang 16:9 hệ thống tự bỏ qua không đè hình)\n"
             "   [DESCRIPTION: 2 câu mô tả ngắn chuẩn đăng YouTube/TikTok trên 1 dòng]\n"
-            "   [TAGS: review phim, phim gon, tom tat phim, ...]\n"
+            "   [TAGS: tu khoa 1, tu khoa 2, ...]\n"
             if ci == 0
+            else ""
+        )
+        part_roster_note = (
+            "\n7. Ở cuối câu trả lời (BÊN NGOÀI khối ```srt```), ghi thêm đúng 1 dòng chốt bảng vai đang dùng để phần sau không bị nhầm nhân vật (vd: `Bảng vai: NAM1=..., NU1=..., NAM2=...`)."
+            if (multi_speaker and total_chunks > 1 and ci < total_chunks - 1)
             else ""
         )
 
         prompt = f"""Vai trò: biên kịch Việt hóa & đạo diễn lồng tiếng video chuyên nghiệp (Trung -> Việt · {part_header}).
 {mode_instruction}
-{multi_speaker_rules}
+{role_example_block}
 YÊU CẦU BẮT BUỘC VỀ NHỊP ĐỌC TIẾNG VIỆT{voice_note}:
 1. Giữ NGUYÊN số thứ tự và dòng timestamp `HH:MM:SS,mmm --> HH:MM:SS,mmm` (XÓA sạch phần ghi chú `[...]` bên cạnh timestamp khi trả lời).
 2. TUÂN THỦ CHẶT SỐ TỪ TIẾNG VIỆT (ÂM TIẾT) GHI TRONG NGOẶC `[đẹp X-Y từ Việt, tối đa Z từ]` (không tính thẻ vai `[NAM1]`/`[NU1]` vào số từ):
    - Mỗi từ tiếng Việt (1 âm tiết) tốn ~{1.0 / syl_rate:.2f}s; mỗi dấu phẩy/chấm tạo nhịp nghỉ tương đương ~1 từ.
    - Nếu câu gốc tiếng Trung nói quá dày chữ -> HÃY TÓM GỌN Ý cho vừa khung `đẹp X-Y từ` để giọng đọc Việt trôi mượt ở tốc độ đồng đều, KHÔNG bị tua nhanh giật cục!
-   - Nếu câu ngắn dư thời gian -> viết tự nhiên, KHÔNG cố bôi dài.
-3. Chuẩn hóa số/đơn vị/tên riêng sang cách đọc tiếng Việt dễ nghe cho AI đọc (vd: `100万` -> `một triệu`, `30%` -> `ba mươi phần trăm`, bỏ ký tự Markdown `**`/`*`). Xưng hô nhất quán xuyên suốt video, CẤM văn dịch Hán Việt cứng nhắc.
-4. Trả về DUY NHẤT nội dung định dạng SRT chuẩn trong 1 khối mã ```srt ... ``` để tôi lưu thành file {out_name_hint}.{optional_header_tip}
+   - Nếu 1 câu gốc bị Whisper cắt thành 2 block liền kề -> hãy chia ý tiếng Việt mượt nối tiếp qua CẢ 2 BLOCK, tuyệt đối không dồn hết vào 1 block rồi bỏ trống block kia.
+3. LỌC RÁC ẢO GIÁC WHISPER: Nếu thấy block nào rõ ràng là rác nhận diện ở đoạn nhạc không lời (như `谢谢观看`, `请订阅`, `字幕由...提供`, `Amara.org`, `优优独播剧场`) -> BỎ HẲN block rác đó, KHÔNG dịch vào giữa phim! Các câu thoại thật thì TUYỆT ĐỐI không được bỏ sót hay tóm tắt.
+4. Chuẩn hóa số/đơn vị sang cách đọc tiếng Việt dễ nghe cho AI đọc (vd: `100万` -> `một triệu`, `30%` -> `ba mươi phần trăm`). CẤM sót chữ tiếng Trung, CẤM Markdown (`**`, `*`), CẤM ghi chú diễn xuất trong ngoặc `(cười lớn)`, `(thở dài)` vì AI sẽ đọc to thành tiếng!
+5. Trả về DUY NHẤT nội dung định dạng SRT chuẩn trong 1 khối mã ```srt ... ``` để tôi lưu thành file {out_name_hint}.{optional_header_tip}{part_roster_note}
 
 {context_block}--- BẢN GỐC TIẾNG TRUNG ---
 {''.join(srt_lines)}

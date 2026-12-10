@@ -38,7 +38,7 @@ DIRECTIVE_RE = re.compile(
     re.IGNORECASE,
 )
 CAST_DIRECTIVE_RE = re.compile(r"^\[CAST_([A-Za-z0-9_]+)\s*:\s*(.*?)\]$", re.IGNORECASE)
-SPEAKER_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9_]+)\]\s*(.+)$")
+SPEAKER_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9_\s]+)\]\s*[:\-–—]?\s*(.+)$")
 
 _DIRECTIVE_KEY_MAP = {
     "thumb": "thumb_headline",
@@ -147,17 +147,77 @@ def extract_script_directives(script_text: str) -> Dict[str, str]:
 
 
 def extract_speaker_and_text(raw_text: str, default_role: str = "narrator") -> Tuple[str, str]:
-    """Tách thẻ vai nhân vật đầu câu thoại Remake (vd '[NAM1] Anh đi đâu?' -> ('nam1', 'Anh đi đâu?'))."""
+    """Tách thẻ vai nhân vật đầu câu thoại Remake (chấp nhận cả [NAM1]: / [NAM 1] - và tước Markdown thừa)."""
     s = str(raw_text or "").strip()
     role = str(default_role or "narrator").strip().lower()
     m = SPEAKER_PREFIX_RE.match(s)
     if m:
-        role = m.group(1).strip().lower()
-        s = m.group(2).strip()
+        candidate_role = re.sub(r"\s+", "", m.group(1).strip()).lower()
+        # Chỉ nhận dạng thẻ vai hợp lý (ngắn, ASCII, không chứa dấu cách thừa sau chuẩn hóa)
+        if candidate_role and len(candidate_role) <= 18:
+            role = candidate_role
+            s = m.group(2).strip()
     # Loại bỏ ký tự Markdown thừa nếu ChatGPT có lỡ sinh ra
     s = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", s)
     s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"\1", s)
     return role, re.sub(r"\s+", " ", s).strip()
+
+
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_STAGE_NOTE_RE = re.compile(r"\(([^()\n]{2,36})\)")
+
+
+def lint_remake_srt(
+    segments_vi: List[Dict[str, Any]],
+    cast_map: Dict[str, str],
+    segments_zh: Optional[List[Dict[str, Any]]] = None,
+) -> List[str]:
+    """Kiểm tra QA nhanh file translated_vi.srt của NB01 trước khi chạy TTS tốn GPU."""
+    warnings: List[str] = []
+    if not segments_vi:
+        warnings.append("File translated_vi.srt không có câu thoại hợp lệ nào!")
+        return warnings
+
+    # 1. Cảnh báo nếu số câu dịch bị hụt quá nhiều so với bản Trung gốc (dấu hiệu ChatGPT cắt cụt)
+    if segments_zh and len(segments_zh) >= 10:
+        ratio = len(segments_vi) / float(len(segments_zh))
+        if ratio < 0.80:
+            warnings.append(
+                f"Số câu dịch ({len(segments_vi)}) ít hơn rõ rệt so với bản gốc ({len(segments_zh)} câu, chỉ đạt {int(ratio*100)}%) "
+                f"— kiểm tra xem ChatGPT có bị cắt cụt nửa sau không!"
+            )
+
+    cjk_hits: List[str] = []
+    bracket_hits: List[str] = []
+    note_hits: List[str] = []
+    unknown_roles: set[str] = set()
+
+    for idx, seg in enumerate(segments_vi, 1):
+        raw_t = str(seg.get("text", "")).strip()
+        role, clean_t = extract_speaker_and_text(raw_t)
+        if role not in cast_map:
+            unknown_roles.add(role)
+        if _CJK_CHAR_RE.search(clean_t):
+            cjk_hits.append(f"#{idx}: {clean_t[:60]}")
+        if "[" in clean_t or "]" in clean_t:
+            bracket_hits.append(f"#{idx}: {clean_t[:60]}")
+        nm = _STAGE_NOTE_RE.search(clean_t)
+        if nm:
+            note_hits.append(f"#{idx}: ({nm.group(1)})")
+
+    if unknown_roles:
+        warnings.append(
+            f"Phát hiện mã vai chưa khai báo ({', '.join(sorted(unknown_roles))}) -> sẽ tự chuyển về giọng chính '{cast_map.get('narrator', '')}'."
+        )
+    if cjk_hits:
+        warnings.append(f"Còn sót chữ tiếng Trung chưa dịch ở {len(cjk_hits)} câu (vd: {'; '.join(cjk_hits[:3])}).")
+    if bracket_hits:
+        warnings.append(f"Phát hiện dấu ngoặc vuông [...] thừa trong lời thoại ở {len(bracket_hits)} câu (vd: {'; '.join(bracket_hits[:3])}).")
+    if note_hits:
+        warnings.append(
+            f"Phát hiện chú thích trong ngoặc (...) có thể bị TTS đọc thành tiếng ở {len(note_hits)} câu (vd: {'; '.join(note_hits[:3])})."
+        )
+    return warnings
 
 
 def _parse_bool_directive(val: str, default: bool) -> bool:

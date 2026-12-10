@@ -359,7 +359,9 @@ def _build_top_hook_filters(
     workspace_root: Path,
     aspect: str,
 ) -> List[str]:
-    """Vẽ dòng tiêu đề Hook 1–2 dòng nổi bật phía trên khung 9:16 (hoặc góc trên 16:9) nếu người dùng nhập."""
+    """Vẽ dòng tiêu đề Hook 1–2 dòng nổi bật phía trên khung dọc 9:16 (tự bỏ qua trên 16:9 để tránh đè lên khung phim)."""
+    if aspect != "9:16":
+        return []
     raw = str(top_hook_title or "").strip()
     if not raw or raw.lower() == "none":
         return []
@@ -367,11 +369,10 @@ def _build_top_hook_filters(
     if not font_path:
         return []
     fp = _escape_ffmpeg_path(font_path)
-    wrap_w = 20 if aspect == "9:16" else 34
-    lines = textwrap.wrap(raw.upper(), width=wrap_w)[:2]
-    fontsize = 56 if aspect == "9:16" else 42
-    line_step = 74 if aspect == "9:16" else 56
-    base_y = 220 if aspect == "9:16" else 46
+    lines = textwrap.wrap(raw.upper(), width=20)[:2]
+    fontsize = 56
+    line_step = 74
+    base_y = 220
     out: List[str] = []
     for i, ln in enumerate(lines):
         safe = _escape_drawtext(ln)
