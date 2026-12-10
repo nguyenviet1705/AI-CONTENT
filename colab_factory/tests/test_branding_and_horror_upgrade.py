@@ -881,3 +881,27 @@ def test_nb01_polish_colon_role_cleanup_qa_linter_horror_fx_and_16x9_hook_guard(
         assert full_decode_ok(env["out_mp4"])[0]
     finally:
         env["CKPT"].release_lock()
+
+
+def test_all_notebooks_colab_param_metadata_is_valid_json():
+    import json
+    import re
+    from conftest import FACTORY_ROOT
+
+    nb_dir = FACTORY_ROOT / "notebooks"
+    checked = 0
+    for nb_path in sorted(nb_dir.glob("*.ipynb")):
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        for ci, cell in enumerate(nb["cells"]):
+            if cell.get("cell_type") != "code":
+                continue
+            for li, ln in enumerate("".join(cell.get("source", [])).splitlines(), 1):
+                if "#@param" not in ln:
+                    continue
+                part = ln.split("#@param", 1)[1].strip()
+                assert "'" not in part, f"{nb_path.name} C{ci} L{li}: single quote in #@param breaks Colab: {ln}"
+                for blk in re.findall(r"\{[^{}]*\}", part):
+                    jsonish = re.sub(r'([{\[,]\s*)([A-Za-z_][A-Za-z0-9_-]*)(\s*:)', r'\1"\2"\3', blk)
+                    json.loads(jsonish)
+                    checked += 1
+    assert checked >= 50
