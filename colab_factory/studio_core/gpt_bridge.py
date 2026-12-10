@@ -514,7 +514,10 @@ YÊU CẦU BẮT BUỘC VỀ NHỊP ĐỌC TIẾNG VIỆT{voice_note}:
    - Mỗi từ tiếng Việt (1 âm tiết) tốn ~{1.0 / syl_rate:.2f}s; mỗi dấu phẩy/chấm tạo nhịp nghỉ tương đương ~1 từ.
    - Nếu câu gốc tiếng Trung nói quá dày chữ -> HÃY TÓM GỌN Ý cho vừa khung `đẹp X-Y từ` để giọng đọc Việt trôi mượt ở tốc độ đồng đều, KHÔNG bị tua nhanh giật cục!
    - Nếu 1 câu gốc bị Whisper cắt thành 2 block liền kề -> hãy chia ý tiếng Việt mượt nối tiếp qua CẢ 2 BLOCK, tuyệt đối không dồn hết vào 1 block rồi bỏ trống block kia.
-3. LỌC RÁC ẢO GIÁC WHISPER: Nếu thấy block nào rõ ràng là rác nhận diện ở đoạn nhạc không lời (như `谢谢观看`, `请订阅`, `字幕由...提供`, `Amara.org`, `优优独播剧场`) -> BỎ HẲN block rác đó, KHÔNG dịch vào giữa phim! Các câu thoại thật thì TUYỆT ĐỐI không được bỏ sót hay tóm tắt.
+3. LỌC RÁC ẢO GIÁC & GIỮ TIẾNG HÉT GỐC:
+   - Nếu gặp block rác Whisper ở đoạn nhạc không lời (`谢谢观看`, `请订阅`, `字幕由...提供`, `Amara.org`, `优优独播剧场`) -> BỎ HẲN block đó!
+   - Nếu gặp block CHỈ là tiếng hét/rên/khóc/thở gấp đơn lẻ không có lời thoại (`啊！`, `啊啊啊`, `呃...`, `嗯...`, `哈哈`) -> BỎ HẲN block đó không dịch để hệ thống tự giữ nguyên tiếng hét/cảm xúc gốc của phim (không để AI đọc chữ "Á!" giả tạo)!
+   - Toàn bộ câu thoại thật TUYỆT ĐỐI không được bỏ sót hay tóm tắt.
 4. Chuẩn hóa số/đơn vị sang cách đọc tiếng Việt dễ nghe cho AI đọc (vd: `100万` -> `một triệu`, `30%` -> `ba mươi phần trăm`). CẤM sót chữ tiếng Trung, CẤM Markdown (`**`, `*`), CẤM ghi chú diễn xuất trong ngoặc `(cười lớn)`, `(thở dài)` vì AI sẽ đọc to thành tiếng!
 5. Trả về DUY NHẤT nội dung định dạng SRT chuẩn trong 1 khối mã ```srt ... ``` để tôi lưu thành file {out_name_hint}.{optional_header_tip}{part_roster_note}
 

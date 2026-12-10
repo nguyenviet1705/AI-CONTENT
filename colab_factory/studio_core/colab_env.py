@@ -145,7 +145,7 @@ def detect_nvenc(verbose: bool = False) -> bool:
     if not shutil.which("ffmpeg"):
         return False
     last_err = ""
-    for preset in ("p4", "fast"):
+    for preset in ("p3", "p4", "fast"):
         try:
             cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",

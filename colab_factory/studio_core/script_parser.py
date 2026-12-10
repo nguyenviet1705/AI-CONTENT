@@ -178,13 +178,34 @@ def lint_remake_srt(
         warnings.append("File translated_vi.srt không có câu thoại hợp lệ nào!")
         return warnings
 
-    # 1. Cảnh báo nếu số câu dịch bị hụt quá nhiều so với bản Trung gốc (dấu hiệu ChatGPT cắt cụt)
-    if segments_zh and len(segments_zh) >= 10:
-        ratio = len(segments_vi) / float(len(segments_zh))
-        if ratio < 0.80:
+    # 1. Cảnh báo nếu số câu dịch bị hụt hoặc bỏ sót cụ thể mốc thời gian nào so với bản Trung gốc
+    if segments_zh:
+        if len(segments_zh) >= 10:
+            ratio = len(segments_vi) / float(len(segments_zh))
+            if ratio < 0.80:
+                warnings.append(
+                    f"Số câu dịch ({len(segments_vi)}) ít hơn rõ rệt so với bản gốc ({len(segments_zh)} câu, chỉ đạt {int(ratio*100)}%) "
+                    f"— kiểm tra xem ChatGPT có bị cắt cụt nửa sau không!"
+                )
+        missing_spots: List[str] = []
+        for z_idx, zseg in enumerate(segments_zh, 1):
+            zs = float(zseg.get("start", 0.0))
+            ze = float(zseg.get("end", zs + 0.5))
+            z_txt = str(zseg.get("text", "")).strip()
+            # Bỏ qua các tiếng cảm thán/hét 1-2 ký tự có thể cố tình giữ âm gốc
+            if len(z_txt) <= 2:
+                continue
+            has_overlap = any(
+                float(vseg.get("end", 0.0)) >= zs - 1.2 and float(vseg.get("start", 0.0)) <= ze + 1.2
+                for vseg in segments_vi
+            )
+            if not has_overlap:
+                missing_spots.append(f"#{zseg.get('id', z_idx)} ({fmt_yt_time(zs)})")
+        if missing_spots:
+            sample = ", ".join(missing_spots[:8])
+            extra = f" ... (+{len(missing_spots) - 8} mốc nữa)" if len(missing_spots) > 8 else ""
             warnings.append(
-                f"Số câu dịch ({len(segments_vi)}) ít hơn rõ rệt so với bản gốc ({len(segments_zh)} câu, chỉ đạt {int(ratio*100)}%) "
-                f"— kiểm tra xem ChatGPT có bị cắt cụt nửa sau không!"
+                f"Phát hiện {len(missing_spots)} câu gốc có thể bị ChatGPT bỏ sót khi dịch: {sample}{extra}"
             )
 
     cjk_hits: List[str] = []

@@ -32,7 +32,7 @@ QUY TẮC BẮT BUỘC (VI PHẠM SẼ LÀM LỖI PHỤ ĐỀ HOẶC TTS ĐỌC 
    - Giữ NGUYÊN số thứ tự và dòng timestamp `HH:MM:SS,mmm --> HH:MM:SS,mmm` (XÓA sạch mọi ghi chú `[...]` hay `(tối đa ...)` sau timestamp).
    - Mỗi 1 giây thoại chỉ nên khoảng **3–4 từ tiếng Việt** (mỗi dấu phẩy/chấm tương đương ~1 từ). Câu Trung nào dày chữ thì TÓM GỌN Ý cho vừa khung giây để giọng Việt trôi mượt ở tốc độ đồng đều.
    - Nếu 1 câu gốc bị Whisper cắt làm 2 block liền kề -> chia đều ý tiếng Việt mượt nối tiếp qua CẢ 2 BLOCK, tuyệt đối không để block nào trống lời.
-   - LỌC RÁC WHISPER: Nếu gặp block rác do Whisper ảo giác ở đoạn nhạc không lời (như `谢谢观看`, `请订阅`, `字幕由...提供`, `Amara.org`, `优优独播剧场`) -> BỎ HẲN block rác đó, KHÔNG dịch vào giữa phim! Toàn bộ thoại thật TUYỆT ĐỐI không được bỏ sót hay tóm tắt.
+   - LỌC RÁC WHISPER & GIỮ TIẾNG HÉT GỐC: BỎ HẲN các block rác ảo giác (`谢谢观看`, `请订阅`, `字幕由...提供`, `Amara.org`, `优优独播剧场`) VÀ bỏ hẳn các block CHỈ là tiếng hét/khóc/rên/thở gấp đơn lẻ (`啊！`, `啊啊啊`, `呃`, `嗯...`) để hệ thống tự giữ nguyên tiếng hét gốc thật của phim! Toàn bộ câu thoại thật TUYỆT ĐỐI không được bỏ sót hay tóm tắt.
 
 5. LÀM SẠCH TUYỆT ĐỐI CHO TTS & CHỐNG CẮT CỤT VIDEO DÀI:
    - CẤM sót bất kỳ chữ tiếng Trung nào. Chuẩn hóa số/đơn vị dễ nghe cho TTS (`100万` -> `một triệu`, `30%` -> `ba mươi phần trăm`, `B2` -> `Bê hai`).

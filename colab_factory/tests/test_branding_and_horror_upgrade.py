@@ -1089,3 +1089,125 @@ def test_nvenc_probe_uses_turing_safe_256x256_and_progress_ffmpeg_works(tmp_path
             total_dur_sec=1.0,
             desc="FailProgress",
         )
+
+
+def test_asr_aligner_viterbi_ctc_and_acoustic_snap_fixes_early_zero_start():
+    from types import SimpleNamespace
+    import numpy as np
+    from studio_core.asr_aligner import (
+        _viterbi_ctc_align,
+        extract_whisper_word_refined_segments,
+        snap_segments_to_voice_activity,
+    )
+
+    # 1. Word-refined Whisper extractor uses words[0].start instead of coarse chunk 0.0
+    fake_raw = [
+        SimpleNamespace(
+            start=0.0,
+            end=5.0,
+            text="你好世界",
+            words=[
+                SimpleNamespace(word="你好", start=2.45, end=3.10),
+                SimpleNamespace(word="世界", start=3.12, end=3.95),
+            ],
+        )
+    ]
+    refined = extract_whisper_word_refined_segments(fake_raw)
+    assert len(refined) == 1
+    assert abs(refined[0]["start"] - 2.45) < 0.01 and abs(refined[0]["end"] - 3.95) < 0.01
+
+    # 2. Pure NumPy Viterbi CTC forced alignment locates exact character frame spans
+    T, V = 60, 10
+    lp = np.full((T, V), -12.0, dtype=np.float64)
+    lp[:, 0] = -0.05  # blank dominant everywhere
+    # Place 3 Hanzi tokens [3, 5, 7] at frames [20..24], [28..31], [35..39]
+    lp[20:25, 0] = -8.0; lp[20:25, 3] = -0.05
+    lp[28:32, 0] = -8.0; lp[28:32, 5] = -0.05
+    lp[35:40, 0] = -8.0; lp[35:40, 7] = -0.05
+    spans = _viterbi_ctc_align(lp, [3, 5, 7], blank_id=0)
+    assert spans is not None and len(spans) == 3
+    assert spans[0][0] == 20 and spans[-1][1] == 40
+
+    # 3. Acoustic Onset/Offset Snap fixes early 0.000 start & trailing silence on 6s waveform
+    sr = 16000
+    wave = np.zeros(sr * 6, dtype=np.float32)
+    t = np.arange(int(sr * 1.5), dtype=np.float32) / sr
+    wave[int(sr * 2.5) : int(sr * 4.0)] = 0.35 * np.sin(2.0 * np.pi * 220.0 * t)
+    bad_segs = [{"id": 1, "start": 0.0, "end": 5.2, "text": "你好吗"}]
+    snapped, stats = snap_segments_to_voice_activity(wave, bad_segs, sr=sr)
+    assert stats["trimmed_starts"] == 1 and stats["trimmed_ends"] == 1
+    assert 2.38 <= snapped[0]["start"] <= 2.55, f"Expected start snapped near 2.5s, got {snapped[0]}"
+    assert 3.95 <= snapped[0]["end"] <= 4.15, f"Expected end snapped near 4.0s, got {snapped[0]}"
+
+
+def test_selective_vocal_masking_mutes_chinese_speech_but_preserves_horror_screams(tmp_path: Path):
+    import numpy as np
+    import soundfile as sf
+    from studio_core.audio_mixer import build_selective_sfx_bed
+
+    sr = 48000
+    n = sr * 6
+    t = np.arange(n, dtype=np.float32) / sr
+    # Quiet ambience in no_vocals (0.04 amp) + loud vocal track (0.60 amp) across all 6s
+    nv_wave = np.column_stack([0.04 * np.sin(2 * np.pi * 110 * t)] * 2)
+    vc_wave = np.column_stack([0.60 * np.sin(2 * np.pi * 520 * t)] * 2)
+
+    nv_path = tmp_path / "no_vocals.wav"
+    vc_path = tmp_path / "vocals.wav"
+    out_path = tmp_path / "selective.wav"
+    sf.write(str(nv_path), nv_wave, sr, subtype="PCM_16")
+    sf.write(str(vc_path), vc_wave, sr, subtype="PCM_16")
+
+    # Chinese speech is ONLY at 1.0..2.5s; horror scream is at 3.5..5.0s (outside speech_intervals)
+    build_selective_sfx_bed(nv_path, vc_path, speech_intervals=[(1.0, 2.5)], out_wav=out_path)
+    assert out_path.exists()
+    out_wave, out_sr = sf.read(str(out_path), dtype="float32")
+    assert out_sr == sr and len(out_wave) == n
+
+    rms_speech = float(np.sqrt(np.mean(out_wave[int(1.25 * sr) : int(2.25 * sr)] ** 2)))
+    rms_scream = float(np.sqrt(np.mean(out_wave[int(3.75 * sr) : int(4.75 * sr)] ** 2)))
+    assert rms_speech < 0.06, f"Chinese speech interval must be muted (got RMS={rms_speech:.3f})"
+    assert rms_scream > 0.35, f"Horror scream outside speech interval must be preserved (got RMS={rms_scream:.3f})"
+
+
+def test_remake_parallel_two_stream_render_and_missing_srt_spot_linter(tmp_path: Path):
+    from studio_core.colab_env import probe_duration
+    from studio_core.script_parser import lint_remake_srt
+    from studio_core.video_renderer import render_remake_mode_a_video
+
+    ws = init_test_workspace(tmp_path)
+    src_mp4 = make_test_mp4(tmp_path / "src_parallel.mp4", seconds=3.6, freq=330.0)
+    mix_wav = make_tone_wav(tmp_path / "mix_parallel.wav", seconds=3.6, freq=260.0)
+    subs = [
+        {"start": 0.2, "end": 1.3, "text": "Nửa đầu khung hình kinh dị."},
+        {"start": 2.1, "end": 3.2, "text": "Nửa sau xuất hiện bóng đen."},
+    ]
+    out_mp4 = tmp_path / "out_parallel_16x9.mp4"
+    render_remake_mode_a_video(
+        source_video=src_mp4,
+        mixed_audio_wav=mix_wav,
+        sub_segments=subs,
+        out_mp4=out_mp4,
+        workspace_root=ws,
+        aspect="16:9",
+        hardsub_clean_mode="blur_bottom",
+        burn_subtitles=True,
+        prefer_nvenc=False,
+        parallel_workers=2,
+        parallel_min_dur_sec=2.0,
+    )
+    assert out_mp4.exists()
+    assert full_decode_ok(out_mp4)[0]
+    assert abs(probe_duration(out_mp4, strict=True) - 3.6) < 0.45
+
+    # Verify upgraded lint_remake_srt flags exact missing Chinese timestamp spots
+    zh_segs = [
+        {"id": 1, "start": 1.0, "end": 3.0, "text": "前面有个人影"},
+        {"id": 2, "start": 10.0, "end": 12.5, "text": "别回头快跑啊"},
+        {"id": 3, "start": 20.0, "end": 22.0, "text": "啊！"},  # short scream <=2 chars intentionally skipped
+    ]
+    vi_segs = [{"id": 1, "start": 1.0, "end": 3.0, "text": "Phía trước có một bóng người."}]
+    warns = lint_remake_srt(vi_segs, {"narrator": "Hải Đăng"}, segments_zh=zh_segs)
+    joined = "\n".join(warns)
+    assert "#2" in joined and "00:10" in joined, f"Expected exact missing spot #2 (00:10), got: {warns}"
+    assert "#3" not in joined, f"Short scream #3 should not be flagged as missing dialogue: {warns}"
