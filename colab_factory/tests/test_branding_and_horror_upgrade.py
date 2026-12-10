@@ -960,3 +960,38 @@ def test_nb01_step1_passes_numpy_float32_to_whisper_bypassing_pyav(tmp_path: Pat
         assert ("cuda", "float16") in seen_devices and ("cpu", "int8") in seen_devices
     finally:
         env["CKPT"].release_lock()
+
+
+def test_custom_mp3_voice_clone_auto_converts_and_clear_missing_error(tmp_path: Path):
+    import pytest
+    from studio_core.tts_vieneu import VieNeuEngine
+
+    samples_dir = tmp_path / "assets" / "voice_samples"
+    samples_dir.mkdir(parents=True)
+    # Create a real .mp3 voice sample via FFmpeg
+    raw_wav = make_tone_wav(tmp_path / "voice_src.wav", seconds=2.0, freq=220.0)
+    mp3_path = samples_dir / "GiongAI.mp3"
+    subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(raw_wav), "-b:a", "128k", str(mp3_path)],
+        check=True,
+    )
+
+    added = []
+
+    class FakeTTS:
+        def add_voice(self, name, path):
+            added.append((name, Path(path)))
+
+    eng = object.__new__(VieNeuEngine)
+    eng.tts = FakeTTS()
+    eng.registered_clones = {}
+
+    # 1. Case-insensitive lookup + automatic .mp3 -> clean .wav conversion before add_voice()!
+    v_name, v_ref = eng.resolve_voice("giongai.mp3", samples_dir)
+    assert v_name == "clone_giongai"
+    assert v_ref is not None and v_ref.endswith(".wav") and Path(v_ref).exists()
+    assert len(added) == 1 and added[0][1].suffix == ".wav"
+
+    # 2. Missing audio file gives clear Vietnamese FileNotFoundError instead of passing filename as preset!
+    with pytest.raises(FileNotFoundError, match="assets/voice_samples"):
+        eng.resolve_voice("KhongTonTai.mp3", samples_dir)
