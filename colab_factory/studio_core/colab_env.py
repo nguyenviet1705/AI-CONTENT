@@ -87,6 +87,24 @@ def setup_workspace(
     return root
 
 
+def record_production_time(checkpoint: Any, step: int, started: float) -> None:
+    """Keep completed stage timings for the current NB01 production run."""
+    elapsed = round(time.perf_counter() - started, 2)
+    prior = checkpoint.get_meta("production_seconds") or {}
+    times = {str(i): prior[str(i)] for i in range(1, step) if str(i) in prior}
+    times[str(step)] = elapsed
+    checkpoint.set_meta("production_seconds", times)
+    print(f"⏱️ Bước {step}: {elapsed:.1f} giây tự động.")
+
+
+def show_production_time(checkpoint: Any) -> None:
+    times = checkpoint.get_meta("production_seconds") or {}
+    if all(str(i) in times for i in (1, 2, 3)):
+        stages = [times[str(i)] for i in (1, 2, 3)]
+        details = " + ".join(f"{elapsed:.1f}" for elapsed in stages)
+        print(f"⏱️ Tổng tự động Bước 1–3: {sum(stages):.1f}s ({details}s). Chưa tính dịch và rà thủ công.")
+
+
 def free_vram(label: str = "") -> None:
     """Giải phóng mạnh RAM & VRAM giữa các bước trên Colab Free (12.7GB RAM / 16GB VRAM)."""
     gc.collect()

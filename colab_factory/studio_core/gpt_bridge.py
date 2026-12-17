@@ -203,8 +203,7 @@ Chỉ trả về DUY NHẤT bản kịch bản sạch hoàn chỉnh trong 1 kh�
 REMAKE_STYLE_GUIDES: Dict[str, str] = {
     "kinh_di": (
         "Phong cách PHIM AI KINH DỊ / QUÁI ĐÀM U ÁM: câu ngắn gọn, gãy gọn, lạnh gáy và giàu sức gợi hình/âm thanh, "
-        "xưng hô tự nhiên đời thường Việt Nam, giữ bầu không khí rờn rợn ám ảnh (CẤM văn phong hài hước hay giải thích sáo rỗng). "
-        "Nếu có lời thì thầm sát tai/giọng ma ám có thể gắn `[WHISPER]` đầu câu, đoạn băng ghi âm/điện thoại gắn `[RADIO]` đầu câu."
+        "xưng hô tự nhiên đời thường Việt Nam, giữ bầu không khí rờn rợn ám ảnh (CẤM văn phong hài hước hay giải thích sáo rỗng)."
     ),
     "tu_tien": (
         "Phong cách PHIM / HOẠT HÌNH 3D TU TIÊN · HUYỀN HUYỄN: giữ CHUẨN HÁN VIỆT cho tên riêng, cảnh giới, công pháp, pháp bảo "
@@ -362,11 +361,17 @@ def export_remake_translation_prompts(
     base_speed: float = 1.0,
     multi_speaker: bool = False,
     voice_hints: Optional[Dict[int, str]] = None,
+    two_voice_only: bool = False,
+    allow_voice_effect_tags: bool = True,
+    file_stem: str = "",
 ) -> List[Path]:
     """Xuất prompt dịch Trung -> Việt (hỗ trợ cả 1 giọng Review lẫn Đa nhân vật lồng tiếng phim) có đo tốc độ giọng thật."""
+    if file_stem and not re.fullmatch(r"[\w-]+", file_stem):
+        raise ValueError("Tên gốc của prompt chỉ dùng chữ, số, dấu gạch ngang và gạch dưới.")
     pdir = Path(out_dir) / "prompts_for_gpt"
     pdir.mkdir(parents=True, exist_ok=True)
-    for stale_prompt in list(pdir.glob("PROMPT_DICH_*.txt")):
+    prompt_pattern = f"{file_stem}-part-*.txt" if file_stem else "PROMPT_DICH_*.txt"
+    for stale_prompt in pdir.glob(prompt_pattern):
         stale_prompt.unlink(missing_ok=True)
     paths: List[Path] = []
     if not segments_zh:
@@ -398,8 +403,38 @@ def export_remake_translation_prompts(
         else f" (tốc độ đọc chuẩn ≈ {syl_rate:.2f} âm tiết/giây)"
     )
     hints_map = voice_hints or {}
+    two_voice_only = multi_speaker and two_voice_only
+    density_note = "Nếu câu gốc tiếng Trung nói quá dày chữ -> HÃY TÓM GỌN Ý cho vừa khung `đẹp X-Y từ` để giọng đọc Việt trôi mượt ở tốc độ đồng đều, KHÔNG bị tua nhanh giật cục!"
 
-    if multi_speaker:
+    if two_voice_only:
+        density_note = (
+            "Nếu lời Việt chỉ hơi dài, gọt cách nói cho vừa nhịp và giữ đủ ý, tên, số liệu quan trọng và cảm xúc. "
+            "Nếu không thể giữ đủ nội dung trong khung, dừng và báo theo mục kiểm tra đoạn dài trước khi xuất SRT."
+        )
+        role_example_block = """
+KIỂM TRA ĐOẠN DÀI BẤT THƯỜNG TRƯỚC KHI DỊCH
+- Rà toàn bộ phần cần dịch theo lượng lời, timestamp, giới hạn từ và nhịp các block liền kề. Nếu nhiều lượt bị dồn vào một block, có dấu hiệu ghép nhầm, hoặc rõ ràng không thể giữ đủ ý khi nói vừa khung, dừng phần hiện tại. Báo từng block theo mẫu `Đoạn dài bất thường: #42 (00:02:15,800 --> 00:02:17,000, 1,2 giây) — ba câu dồn vào một khung, tối đa 4 từ`. Chờ tôi xử lý trước khi dịch hoặc xuất SRT. Giữ nguyên block và timestamp.
+
+CHẾ ĐỘ HAI GIỌNG NAM/NỮ
+- Gắn đúng một thẻ ở đầu mỗi block thoại: `[NAM1]` cho giọng Nam hoặc `[NU1]` cho giọng Nữ. Dùng chung mã cho mọi nhân vật cùng nhóm, kể cả lời dẫn. Dùng giọng đã cài trên form NB01. Không tạo mã riêng cho nhân vật, không xuất thẻ CAST và không tự chọn hay đổi giọng.
+- Dùng gợi ý cao độ Nam/Nữ nếu có, rồi đối chiếu lời tự giới thiệu, xưng hô và lượt hỏi–đáp. Mã Nemotron, nếu có, chỉ giúp nối lượt nói của cùng người. Tên được gọi thường là người nghe. Giữ xưng hô theo quan hệ trong cảnh và tự sửa mã Nam/Nữ khi ngữ cảnh xác nhận gán nhầm.
+- Nếu chưa chắc do gợi ý mâu thuẫn, thiếu ngữ cảnh hoặc nói chồng, chỉ dùng mã tạm khi có căn cứ nghiêng về một nhóm. Báo ngoài khối SRT theo mẫu `Cần nghe lại: #42 (00:02:15,800) — có thể đổi người giữa block`. Nếu chưa có căn cứ chọn nhóm, chờ tôi xác nhận trước khi xuất phần đó. Giữ nguyên số block và timestamp.
+
+VIỆT HÓA LỜI THOẠI
+- Viết như người Việt nói trong cảnh đó. Đổi trật tự câu, lược từ thừa và giữ ý, xưng hô, cảm xúc. Khi câu mang sắc thái cảm thán, dùng tiểu từ và dấu câu theo ngữ cảnh, ví dụ “Ở đây cũng có người leo núi à?” khi bất ngờ hỏi lại, hoặc “Ồ, ở đây cũng có người leo núi!” khi vừa phát hiện. Giữ tiếng đáp như “Ừ” khi có ý nghĩa.
+
+VÍ DỤ ĐỊNH DẠNG SRT HAI GIỌNG:
+```srt
+1
+00:00:01,000 --> 00:00:03,200
+[NAM1] Ở đây cũng có người leo núi à?
+
+2
+00:00:03,400 --> 00:00:05,500
+[NU1] Ừ, em vừa thấy họ đi qua.
+```
+"""
+    elif multi_speaker:
         role_example_block = """
 QUY TẮC PHÂN VAI ĐA NHÂN VẬT (BẮT BUỘC KHI LỒNG TIẾNG NHIỀU NGƯỜI):
 - Lập bảng vai riêng cho video hiện tại. Nếu có mã `SPEAKER_00`, `SPEAKER_01` từ Nemotron, dùng chúng để nối các lượt nói của cùng người, rồi đối chiếu nội dung để gán mã vai. Dùng mã Nemotron trong phạm vi video hiện tại. Xác định tên, giới tính và độ tuổi nhân vật theo nội dung phim khi có căn cứ.
@@ -449,7 +484,7 @@ VÍ DỤ ĐỊNH DẠNG SRT ĐA NHÂN VẬT CHUẨN:
     else:
         horror_fx_tip = (
             "- Riêng với phim kinh dị, bạn vẫn có thể gắn `[WHISPER]` ở đầu câu thì thầm lạnh sát tai hoặc `[RADIO]` ở đầu câu ghi âm/điện thoại (các câu kể bình thường để trống không cần thẻ).\n"
-            if style_key == "kinh_di"
+            if allow_voice_effect_tags and style_key == "kinh_di"
             else "- KHÔNG gắn bất kỳ thẻ `[...]` nào trong lời thoại.\n"
         )
         role_example_block = f"""
@@ -481,6 +516,8 @@ Không một bóng người, nhưng dưới nền gạch lại in hai dấu châ
             ctx_lines = []
             for segment in prev_ctx:
                 speaker_hint = _speaker_prompt_hint(segment) if multi_speaker else ""
+                if two_voice_only and not speaker_hint:
+                    speaker_hint = hints_map.get(segment["id"], "")
                 speaker_note = f" [{speaker_hint}]" if speaker_hint else ""
                 ctx_lines.append(f"  #{segment['id']} [{fmt_srt_time(segment['start'])}]{speaker_note}: {segment['text']}")
             extra_role_note = " & MÃ VAI [NAM1]/[NU1]..." if multi_speaker else ""
@@ -507,8 +544,11 @@ Không một bóng người, nhưng dưới nền gạch lại in hai dấu châ
             max_words = max(3, int(round(net_sec * syl_rate * 0.94)))
             ideal_low = max(2, int(round(max_words * 0.72)))
             ideal_high = max(ideal_low, int(round(max_words * 0.90)))
-            hint_str = _speaker_prompt_hint(seg) or hints_map.get(int(seg.get("id", 0)), "")
-            hint_part = f"{hint_str} | " if (multi_speaker and hint_str) else ""
+            hint_part = ""
+            if multi_speaker:
+                hint_str = _speaker_prompt_hint(seg) or hints_map.get(int(seg.get("id", 0)), "")
+                if hint_str:
+                    hint_part = f"{hint_str} | "
             srt_lines.append(
                 f"{seg['id']}\n"
                 f"{fmt_srt_time(s_t)} --> {fmt_srt_time(e_t)}   [{hint_part}khung {avail_slot:.1f}s | đẹp {ideal_low}-{ideal_high} từ Việt, tối đa {max_words} từ]\n"
@@ -520,11 +560,18 @@ Không một bóng người, nhưng dưới nền gạch lại in hai dấu châ
             if total_chunks == 1
             else f"Phần {ci + 1}/{total_chunks} (câu #{sub[0]['id']} đến #{sub[-1]['id']} / tổng {n} câu)"
         )
-        out_name_hint = (
-            "`translated_vi.srt`"
-            if total_chunks == 1
-            else f"`translated_part_{ci + 1:02d}.srt` (hệ thống tự ghép tất cả các phần)"
-        )
+        if file_stem:
+            part_stem = f"{file_stem}-part-{ci + 1:02d}"
+            fname = f"{part_stem}.txt"
+            out_name_hint = f"`{part_stem}.srt`"
+        elif total_chunks == 1:
+            fname = "PROMPT_DICH_FULL.txt"
+            out_name_hint = "`translated_vi.srt`"
+        else:
+            fname = f"PROMPT_DICH_PART_{ci + 1:02d}_of_{total_chunks:02d}.txt"
+            out_name_hint = f"`translated_part_{ci + 1:02d}.srt`"
+        if total_chunks > 1:
+            out_name_hint += " (hệ thống tự ghép tất cả các phần)"
         optional_header_tip = (
             "\n6. (Tùy chọn) Ngay TRÊN block số 1 (cách 1 dòng trống), bạn có thể thêm sẵn:\n"
             "   [TITLE: Tiêu đề video tiếng Việt cực cuốn]\n"
@@ -536,23 +583,24 @@ Không một bóng người, nhưng dưới nền gạch lại in hai dấu châ
         )
         part_roster_note = (
             "\n7. Ngoài khối SRT, ghi một dòng bảng vai của video để dùng ở phần sau (vd: `Bảng vai: SPEAKER_00 → NAM1 → Tạ Sơn`). Nếu thiếu mã người nói, ghi mã vai và tên hoặc mô tả nhân vật."
-            if (multi_speaker and total_chunks > 1 and ci < total_chunks - 1)
+            if (multi_speaker and not two_voice_only and total_chunks > 1 and ci < total_chunks - 1)
             else ""
         )
         review_note = " Sau khối mã, thêm dòng cần nghe lại nếu có theo mục rà soát vai." if multi_speaker else ""
+        role_word_note = " (không tính thẻ vai `[NAM1]`/`[NU1]` vào số từ)" if multi_speaker else ""
 
         prompt = f"""Vai trò: biên kịch Việt hóa & đạo diễn lồng tiếng video chuyên nghiệp (Trung -> Việt · {part_header}).
 {mode_instruction}
 {role_example_block}
 YÊU CẦU BẮT BUỘC VỀ NHỊP ĐỌC TIẾNG VIỆT{voice_note}:
 1. Giữ NGUYÊN số thứ tự và dòng timestamp `HH:MM:SS,mmm --> HH:MM:SS,mmm` (XÓA sạch phần ghi chú `[...]` bên cạnh timestamp khi trả lời).
-2. TUÂN THỦ CHẶT SỐ TỪ TIẾNG VIỆT (ÂM TIẾT) GHI TRONG NGOẶC `[đẹp X-Y từ Việt, tối đa Z từ]` (không tính thẻ vai `[NAM1]`/`[NU1]` vào số từ):
+2. TUÂN THỦ CHẶT SỐ TỪ TIẾNG VIỆT (ÂM TIẾT) GHI TRONG NGOẶC `[đẹp X-Y từ Việt, tối đa Z từ]`{role_word_note}:
    - Mỗi từ tiếng Việt (1 âm tiết) tốn ~{1.0 / syl_rate:.2f}s; mỗi dấu phẩy/chấm tạo nhịp nghỉ tương đương ~1 từ.
-   - Nếu câu gốc tiếng Trung nói quá dày chữ -> HÃY TÓM GỌN Ý cho vừa khung `đẹp X-Y từ` để giọng đọc Việt trôi mượt ở tốc độ đồng đều, KHÔNG bị tua nhanh giật cục!
+   - {density_note}
    - Nếu 1 câu gốc bị Whisper cắt thành 2 block liền kề -> hãy chia ý tiếng Việt mượt nối tiếp qua CẢ 2 BLOCK, tuyệt đối không dồn hết vào 1 block rồi bỏ trống block kia.
 3. LỌC RÁC ẢO GIÁC & GIỮ TIẾNG HÉT GỐC:
    - Nếu gặp block rác Whisper ở đoạn nhạc không lời (`谢谢观看`, `请订阅`, `字幕由...提供`, `Amara.org`, `优优独播剧场`) -> BỎ HẲN block đó!
-   - Nếu gặp block CHỈ là tiếng hét/rên/khóc/thở gấp đơn lẻ không có lời thoại (`啊！`, `啊啊啊`, `呃...`, `嗯...`, `哈哈`) -> BỎ HẲN block đó không dịch để hệ thống tự giữ nguyên tiếng hét/cảm xúc gốc của phim (không để AI đọc chữ "Á!" giả tạo)!
+   - Nếu gặp block chỉ có âm thanh phi lời như tiếng hét, rên, khóc hoặc thở gấp, bỏ block đó để hệ thống giữ âm thanh gốc. Giữ tiếng đệm nếu đó là lời đáp hoặc có ý nghĩa trong câu.
    - Toàn bộ câu thoại thật TUYỆT ĐỐI không được bỏ sót hay tóm tắt.
 4. Chuẩn hóa số/đơn vị sang cách đọc tiếng Việt dễ nghe cho AI đọc (vd: `100万` -> `một triệu`, `30%` -> `ba mươi phần trăm`). CẤM sót chữ tiếng Trung, CẤM Markdown (`**`, `*`), CẤM ghi chú diễn xuất trong ngoặc `(cười lớn)`, `(thở dài)` vì AI sẽ đọc to thành tiếng!
 5. Đặt toàn bộ nội dung SRT chuẩn trong 1 khối mã ```srt ... ``` để tôi lưu thành file {out_name_hint}.{review_note}{optional_header_tip}{part_roster_note}
@@ -560,12 +608,13 @@ YÊU CẦU BẮT BUỘC VỀ NHỊP ĐỌC TIẾNG VIỆT{voice_note}:
 {context_block}--- BẢN GỐC TIẾNG TRUNG ---
 {''.join(srt_lines)}
 """
-        fname = "PROMPT_DICH_FULL.txt" if total_chunks == 1 else f"PROMPT_DICH_PART_{ci + 1:02d}_of_{total_chunks:02d}.txt"
         fp = pdir / fname
         fp.write_text(prompt, encoding="utf-8")
         paths.append(fp)
 
-    mode_lbl = "Đa nhân vật" if multi_speaker else "1 giọng"
+    mode_lbl = "1 giọng"
+    if multi_speaker:
+        mode_lbl = "Hai giọng Nam/Nữ" if two_voice_only else "Đa nhân vật"
     print(f"[GPT BRIDGE] Đã xuất {len(paths)} file prompt dịch [{mode_lbl}] ({'1 file trọn bộ' if total_chunks == 1 else f'{total_chunks} phần có ngữ cảnh nối'}) tại: {pdir}")
     return paths
 

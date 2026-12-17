@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import math
 import shutil
 import tempfile
 import textwrap
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from uuid import uuid4
 
+from .checkpoint import JobCheckpoint, compute_fingerprint
 from .colab_env import (
     FFmpegExecutionError,
+    MediaValidationError,
     attempt_temp_dir,
     find_font,
     get_video_encoder_args,
@@ -21,6 +26,16 @@ from .colab_env import (
     staged_output,
 )
 from .script_parser import fmt_yt_time
+
+
+FrameRegion = Tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
+class ManualRemakeRegions:
+    logo: FrameRegion
+    subtitles: FrameRegion
+    logo_png: Path
 
 
 # ==============================================================================
@@ -81,6 +96,7 @@ def build_ass_subtitles(
     margin_v: int = 240,
     box_bg: bool = True,
     subtitle_style: str = "box_classic",  # 'shorts_bold' | 'box_classic'
+    region: Optional[FrameRegion] = None,
 ) -> Path:
     """Tạo file phụ đề .ass đẹp, hỗ trợ dấu tiếng Việt sắc nét cho cả 9:16 và 16:9."""
     out_ass = Path(out_ass)
@@ -107,6 +123,16 @@ def build_ass_subtitles(
         eff_font_size = font_size
         render_segs = segments
 
+    alignment, margin_l, margin_r = 2, 55, 55
+    position = ""
+    if region is not None:
+        x, y, width, height = region
+        padding = min(12, width // 12)
+        alignment, margin_v = 5, 0
+        margin_l, margin_r = x + padding, play_res_x - x - width + padding
+        eff_font_size = min(eff_font_size, max(10, height // 2), max(10, width // 8))
+        position = rf"{{\pos({x + width // 2},{y + height // 2})}}"
+
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {play_res_x}
@@ -116,7 +142,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},{eff_font_size},{primary_col},&H0000FFFF,&H00000000,{back_color},-1,0,0,0,100,100,0,0,{border_style},{outline},{shadow},2,55,55,{margin_v},1
+Style: Default,{font_name},{eff_font_size},{primary_col},&H0000FFFF,&H00000000,{back_color},-1,0,0,0,100,100,0,0,{border_style},{outline},{shadow},{alignment},{margin_l},{margin_r},{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -128,7 +154,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             continue
         st = _fmt_ass_time(float(seg["start"]))
         en = _fmt_ass_time(float(seg["end"]))
-        lines.append(f"Dialogue: 0,{st},{en},Default,,0,0,0,,{txt}")
+        lines.append(f"Dialogue: 0,{st},{en},Default,,0,0,0,,{position}{txt}")
 
     out_ass.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_ass
@@ -460,6 +486,68 @@ def _build_top_delogo_filters(
     return filters
 
 
+def remake_frame_size(aspect: str) -> Tuple[int, int]:
+    return (1080, 1920) if aspect == "9:16" else (1920, 1080)
+
+
+def _build_remake_framing(
+    prep_filters: List[str],
+    aspect: str,
+    *,
+    skip_16x9_scale: bool = False,
+    blur_height_ratio: Optional[float] = None,
+    blur_offset_ratio: float = 0.0,
+) -> Tuple[List[str], str]:
+    tw, th = remake_frame_size(aspect)
+    prep = ",".join(prep_filters)
+    if aspect == "9:16":
+        parts = [
+            f"[0:v]{prep},split=2[bg_src][fg_src];"
+            f"[bg_src]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},"
+            "boxblur=28:5,eq=brightness=-0.12[bg];"
+            f"[fg_src]scale={tw}:{th}:force_original_aspect_ratio=decrease[fg_scaled]"
+        ]
+        fg = "[fg_scaled]"
+        if blur_height_ratio is not None:
+            parts.append(_build_hardsub_blur_stage(fg, "[fg_clean]", blur_height_ratio, blur_offset_ratio))
+            fg = "[fg_clean]"
+        parts.append(f"[bg]{fg}overlay=(W-w)/2:(H-h)/2[framed]")
+        return parts, "[framed]"
+
+    framing = "" if skip_16x9_scale else f",scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}"
+    parts = [f"[0:v]{prep}{framing}[framed]"]
+    if blur_height_ratio is not None:
+        parts.append(_build_hardsub_blur_stage("[framed]", "[cleaned]", blur_height_ratio, blur_offset_ratio))
+        return parts, "[cleaned]"
+    return parts, "[framed]"
+
+
+def capture_remake_overlay_preview(source: Path, out_jpg: Path, aspect: str, seconds: float) -> None:
+    """Ảnh xem trước khung xuất đã lật gương, trước khi che hoặc đặt chữ."""
+    parts, label = _build_remake_framing(
+        ["hflip", "eq=contrast=1.05:saturation=1.08:brightness=0.01"],
+        aspect,
+    )
+    width = 720 if aspect == "16:9" else 405
+    parts.append(f"{label}scale={width}:-1,setsar=1[preview]")
+    run_ffmpeg([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-ss", f"{seconds:.3f}", "-i", str(source),
+        "-filter_complex", ";".join(parts), "-map", "[preview]",
+        "-frames:v", "1", "-q:v", "3", str(out_jpg),
+    ], "RemakeOverlayPreview")
+
+
+def _build_region_blur(in_label: str, out_label: str, region: FrameRegion, tag: str) -> str:
+    x, y, width, height = region
+    return (
+        f"{in_label}split=2[{tag}_base][{tag}_crop];"
+        f"[{tag}_crop]crop={width}:{height}:{x}:{y},"
+        f"boxblur=lr='min(22,min(w,h)/2-1)':lp=3:cr='min(11,min(cw,ch)/2-1)':cp=3[{tag}_blurred];"
+        f"[{tag}_base][{tag}_blurred]overlay={x}:{y}{out_label}"
+    )
+
+
 def render_remake_mode_a_video(
     source_video: Path,
     mixed_audio_wav: Path,
@@ -483,36 +571,36 @@ def render_remake_mode_a_video(
     parallel_min_dur_sec: float = 480.0,
     clean_bilibili_logo: bool = False,
     clean_top_disclaimer: bool = False,
-) -> Path:
+    manual_regions: Optional[ManualRemakeRegions] = None,
+    segment_duration_sec: Optional[float] = None,
+    segment_fingerprint: Optional[str] = None,
+) -> Path | List[Path]:
     """Biến đổi video nguồn (Chế độ A) với staging & probe bảo toàn master cũ.
 
     Tự động tối ưu:
     - Bỏ bước scale+crop thừa trên CPU khi video 16:9 nguồn đã đúng 1920x1080.
     - Render song song 2 luồng GPU NVENC cho video dài (>=8 phút) tận dụng đủ 2 vCPU + đa luồng NVENC Tesla T4,
       rồi ghép nối không nén lại (-c:v copy) giữ nguyên 100% chất lượng.
+    - Khi có segment_duration_sec, lưu và đánh dấu checkpoint sau từng phần trên timeline thành phẩm.
     """
+    if segment_duration_sec is not None and (
+        not math.isfinite(segment_duration_sec) or segment_duration_sec < 0.000001
+    ):
+        raise ValueError("Thời lượng mỗi file phải là số hữu hạn và ít nhất 1 micro giây.")
     out_mp4 = Path(out_mp4)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     enc_args = get_video_encoder_args(prefer_nvenc=prefer_nvenc, crf=20)
     font_path = find_font(workspace_root, bold=True)
     fonts_dir = font_path.parent if font_path else Path("/usr/share/fonts")
 
-    if aspect == "9:16":
-        tw, th = 1080, 1920
-        sub_size, margin_v = 56, 300
-    else:
-        tw, th = 1920, 1080
-        sub_size, margin_v = 52, 75
-
-    ass_path = out_mp4.with_suffix(".ass")
-    if burn_subtitles and sub_segments:
-        build_ass_subtitles(
-            sub_segments, ass_path,
-            play_res_x=tw, play_res_y=th,
-            font_size=sub_size, margin_v=margin_v,
-            box_bg=(subtitle_style != "shorts_bold"),
-            subtitle_style=subtitle_style,
-        )
+    tw, th = remake_frame_size(aspect)
+    sub_size, margin_v = (56, 300) if aspect == "9:16" else (52, 75)
+    subtitle_region = manual_regions.subtitles if manual_regions else None
+    logo_args = ["-i", str(manual_regions.logo_png)] if manual_regions else []
+    if manual_regions:
+        hardsub_clean_mode = "none"
+        clean_bilibili_logo = False
+        channel_watermark = ""
 
     src_info = probe_media(source_video, strict=False)
     v_streams = [st for st in (src_info.get("streams") or []) if st.get("codec_type") == "video"]
@@ -543,8 +631,10 @@ def render_remake_mode_a_video(
         clean_top_disclaimer=bool(clean_top_disclaimer),
     )
 
-    def _build_filtergraph(chunk_ass_path: Optional[Path], add_tpad: bool) -> Tuple[str, str]:
-        fc_parts: List[str] = []
+    def _build_filtergraph(
+        chunk_ass_path: Optional[Path], add_tpad: bool, logo_input: str, *,
+        trim_sec: float = 0.0, pad_sec: float = 8.0,
+    ) -> Tuple[str, str]:
         prep_filters: List[str] = []
 
         if mirror_horizontal:
@@ -557,31 +647,26 @@ def render_remake_mode_a_video(
 
         prep_filters.append("eq=contrast=1.05:saturation=1.08:brightness=0.01")
         if add_tpad:
-            prep_filters.append("tpad=stop_mode=clone:stop_duration=8")
+            prep_filters.append(f"tpad=stop_mode=clone:stop_duration={pad_sec:g}")
+        if trim_sec > 0:
+            prep_filters.extend([f"trim=start={trim_sec:.6f}", "setpts=PTS-STARTPTS"])
 
-        if aspect == "9:16":
+        fc_parts, cur_label = _build_remake_framing(
+            prep_filters, aspect,
+            skip_16x9_scale=skip_16x9_scale,
+            blur_height_ratio=blur_height_ratio if hardsub_clean_mode == "blur_bottom" else None,
+            blur_offset_ratio=blur_offset_ratio,
+        )
+        if manual_regions:
+            fc_parts.append(_build_region_blur(cur_label, "[sub_masked]", manual_regions.subtitles, "manual_sub"))
+            fc_parts.append(_build_region_blur("[sub_masked]", "[logo_masked]", manual_regions.logo, "manual_logo"))
+            x, y, width, height = manual_regions.logo
             fc_parts.append(
-                f"[0:v]{','.join(prep_filters)},split=2[bg_src][fg_src];"
-                f"[bg_src]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},boxblur=28:5,eq=brightness=-0.12[bg];"
-                f"[fg_src]scale={tw}:{th}:force_original_aspect_ratio=decrease[fg_scaled]"
+                f"{logo_input}format=rgba,scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1[channel_logo];"
+                f"[logo_masked][channel_logo]overlay=x={x}+({width}-overlay_w)/2:"
+                f"y={y}+({height}-overlay_h)/2[branded]"
             )
-            fg_label = "[fg_scaled]"
-            if hardsub_clean_mode == "blur_bottom":
-                fc_parts.append(_build_hardsub_blur_stage(fg_label, "[fg_clean]", blur_height_ratio, blur_offset_ratio))
-                fg_label = "[fg_clean]"
-            fc_parts.append(f"[bg]{fg_label}overlay=(W-w)/2:(H-h)/2[framed]")
-            cur_label = "[framed]"
-        else:
-            if skip_16x9_scale:
-                fc_parts.append(f"[0:v]{','.join(prep_filters)}[framed]")
-            else:
-                fc_parts.append(
-                    f"[0:v]{','.join(prep_filters)},scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}[framed]"
-                )
-            cur_label = "[framed]"
-            if hardsub_clean_mode == "blur_bottom":
-                fc_parts.append(_build_hardsub_blur_stage(cur_label, "[cleaned]", blur_height_ratio, blur_offset_ratio))
-                cur_label = "[cleaned]"
+            cur_label = "[branded]"
 
         post_filters: List[str] = list(hook_filters)
         if wm_filter:
@@ -600,6 +685,99 @@ def render_remake_mode_a_video(
     is_nvenc = "h264_nvenc" in enc_args
     enc_label = "GPU h264_nvenc" if is_nvenc else "CPU libx264"
     hw_decode_args: List[str] = ["-hwaccel", "cuda"] if (is_nvenc and src_codec in {"h264", "hevc"}) else []
+
+    def _render_with_audio(
+        target: Path, filtergraph: Tuple[str, str], duration: float, desc: str,
+        *, video_start: float = 0.0, audio_start: float = 0.0,
+    ) -> None:
+        fc_str, vmap = filtergraph
+        video_seek = ["-ss", f"{video_start:.6f}"] if video_start else []
+        audio_seek = ["-ss", f"{audio_start:.6f}"] if audio_start else []
+
+        def _build_cmd(decode_prefix: List[str]) -> List[str]:
+            return [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                *decode_prefix, *video_seek, "-i", str(source_video),
+                *audio_seek, "-i", str(mixed_audio_wav), *logo_args,
+                "-filter_complex", fc_str, "-map", vmap, "-map", "1:a",
+                "-t", f"{duration:.6f}", *enc_args,
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(target),
+            ]
+
+        try:
+            run_ffmpeg_with_progress(_build_cmd(hw_decode_args), total_dur_sec=duration, desc=desc)
+        except FFmpegExecutionError:
+            if not hw_decode_args:
+                raise
+            print("[VIDEO] ⚠️ GPU decode gặp định dạng lạ -> tự chuyển sang giải mã CPU + nén GPU NVENC...", flush=True)
+            run_ffmpeg_with_progress(_build_cmd([]), total_dur_sec=duration, desc=desc)
+
+    if segment_duration_sec is not None:
+        duration_us = round(audio_dur * 1_000_000)
+        part_us = round(segment_duration_sec * 1_000_000)
+        part_count = (duration_us + part_us - 1) // part_us
+        parts_root = out_mp4.parent / f"{out_mp4.stem}_cac_phan"
+        run_id = uuid4().hex[:12]
+        if segment_fingerprint:
+            run_id = compute_fingerprint({"render": segment_fingerprint, "part_us": part_us})[:16]
+        parts_dir = parts_root / f"lan_{run_id}"
+        checkpoint = JobCheckpoint(parts_dir)
+        print(f"[VIDEO] 🎬 {part_count} phần | {enc_label} | {parts_dir}", flush=True)
+        parts: List[Path] = []
+
+        with attempt_temp_dir(Path(tempfile.gettempdir()), prefix="remake_parts") as local_tmp:
+            for index in range(part_count):
+                part_name = f"phan_{index + 1:03d}"
+                part = parts_dir / f"{part_name}.mp4"
+                parts.append(part)
+                if checkpoint.is_done(part_name, [part], fingerprint=segment_fingerprint):
+                    print(f"[VIDEO] ✓ Đã có phần {index + 1}/{part_count} trên Drive: {part.name}", flush=True)
+                    continue
+                if part.exists() and part_name not in checkpoint.state["steps"]:
+                    # Phiên trước có thể đã publish MP4 nhưng bị ngắt ngay trước khi ghi checkpoint.
+                    try:
+                        checkpoint.mark_done(part_name, [part], fingerprint=segment_fingerprint)
+                    except MediaValidationError:
+                        pass
+                    else:
+                        print(f"[VIDEO] ✓ Đã xác nhận phần {index + 1}/{part_count} trên Drive: {part.name}", flush=True)
+                        continue
+
+                start_us = index * part_us
+                end_us = min(start_us + part_us, duration_us)
+                start_sec, end_sec = start_us / 1_000_000, end_us / 1_000_000
+                part_sec = (end_us - start_us) / 1_000_000
+                ass_part = None
+                if burn_subtitles and sub_segments:
+                    part_subs = _slice_and_shift_subs(sub_segments, start_sec, end_sec)
+                    if part_subs:
+                        ass_part = local_tmp / "remake_part.ass"
+                        build_ass_subtitles(
+                            part_subs, ass_part, play_res_x=tw, play_res_y=th,
+                            font_size=sub_size, margin_v=margin_v,
+                            box_bg=(subtitle_style != "shorts_bold"), subtitle_style=subtitle_style,
+                            region=subtitle_region,
+                        )
+
+                # Giữ một khung hình để kéo đuôi nếu track âm thanh vượt thời lượng nguồn.
+                video_start = min(start_sec, max(0.0, src_dur - 1.0)) if src_dur > 0 else start_sec
+                pad_sec = max(8.0, end_sec - src_dur + 1.0) if src_dur > 0 else 8.0
+                filtergraph = _build_filtergraph(
+                    ass_part, add_tpad=True, logo_input="[2:v]",
+                    trim_sec=start_sec - video_start, pad_sec=pad_sec,
+                )
+                local_part = local_tmp / "remake_part.mp4"
+                print(f"[VIDEO] Đang render phần {index + 1}/{part_count}: {part.name}", flush=True)
+                _render_with_audio(
+                    local_part, filtergraph, part_sec, f"Phần {index + 1}/{part_count}",
+                    video_start=video_start, audio_start=start_sec,
+                )
+                with staged_output(part, kind="mp4", expect_video=True, expect_audio=True) as staged_part:
+                    shutil.copy2(local_part, staged_part)
+                checkpoint.mark_done(part_name, [part], fingerprint=segment_fingerprint)
+                local_part.unlink()
+                print(f"[VIDEO] ✓ Đã lưu và ghi checkpoint phần {index + 1}/{part_count}: {part}", flush=True)
+        return parts
 
     can_parallel = (
         int(parallel_workers) >= 2
@@ -621,6 +799,16 @@ def render_remake_mode_a_video(
     # Render trên ổ SSD cục bộ (/tmp) để -movflags +faststart chạy trong 1-2 giây rồi chép 1 lần lên Drive
     with attempt_temp_dir(Path(tempfile.gettempdir()), prefix="remake_render") as local_tmp:
         local_mp4 = local_tmp / "remake_out.mp4"
+        ass_path = local_tmp / "regions.ass" if manual_regions else out_mp4.with_suffix(".ass")
+        if burn_subtitles and sub_segments and (not manual_regions or not can_parallel):
+            build_ass_subtitles(
+                sub_segments, ass_path,
+                play_res_x=tw, play_res_y=th,
+                font_size=sub_size, margin_v=margin_v,
+                box_bg=(subtitle_style != "shorts_bold"),
+                subtitle_style=subtitle_style,
+                region=subtitle_region,
+            )
 
         if can_parallel:
             chunks_spec = [
@@ -642,8 +830,9 @@ def render_remake_mode_a_video(
                             font_size=sub_size, margin_v=margin_v,
                             box_bg=(subtitle_style != "shorts_bold"),
                             subtitle_style=subtitle_style,
+                            region=subtitle_region,
                         )
-                fc_str, vmap = _build_filtergraph(ch_ass, add_tpad=add_tpad)
+                fc_str, vmap = _build_filtergraph(ch_ass, add_tpad=add_tpad, logo_input="[1:v]")
                 ch_mp4 = local_tmp / f"vchunk_{ci}.mp4"
 
                 def _chunk_cmd(dec_prefix: List[str]) -> List[str]:
@@ -653,6 +842,7 @@ def render_remake_mode_a_video(
                         *dec_prefix,
                         *ss_args,
                         "-i", str(source_video),
+                        *logo_args,
                         "-filter_complex", fc_str,
                         "-map", vmap,
                         "-t", f"{ch_dur:.3f}",
@@ -693,38 +883,11 @@ def render_remake_mode_a_video(
                 str(local_mp4),
             ], "RemakeParallelConcatMux")
         else:
-            fc_str, vmap = _build_filtergraph(ass_path if (burn_subtitles and ass_path.exists()) else None, add_tpad=True)
-
-            def _build_remake_cmd(target_mp4: Path, decode_prefix: List[str]) -> List[str]:
-                return [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    *decode_prefix,
-                    "-i", str(source_video),
-                    "-i", str(mixed_audio_wav),
-                    "-filter_complex", fc_str,
-                    "-map", vmap, "-map", "1:a",
-                    "-t", f"{audio_dur:.3f}",
-                    *enc_args,
-                    "-c:a", "aac", "-b:a", "192k",
-                    "-movflags", "+faststart",
-                    str(target_mp4),
-                ]
-
-            try:
-                run_ffmpeg_with_progress(
-                    _build_remake_cmd(local_mp4, hw_decode_args),
-                    total_dur_sec=audio_dur,
-                    desc="RemakeModeARender",
-                )
-            except FFmpegExecutionError:
-                if not hw_decode_args:
-                    raise
-                print("[VIDEO] ⚠️ GPU decode gặp định dạng lạ -> tự chuyển sang giải mã CPU + nén GPU NVENC...", flush=True)
-                run_ffmpeg_with_progress(
-                    _build_remake_cmd(local_mp4, []),
-                    total_dur_sec=audio_dur,
-                    desc="RemakeModeARender",
-                )
+            filtergraph = _build_filtergraph(
+                ass_path if (burn_subtitles and ass_path.exists()) else None,
+                add_tpad=True, logo_input="[2:v]",
+            )
+            _render_with_audio(local_mp4, filtergraph, round(audio_dur, 3), "RemakeModeARender")
 
         with staged_output(out_mp4, kind="mp4", expect_video=True, expect_audio=True) as staged_mp4:
             shutil.copy2(local_mp4, staged_mp4)

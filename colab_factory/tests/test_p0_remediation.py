@@ -155,7 +155,8 @@ def test_r02_nb01_source_change_blocks_stale_dub_and_keeps_same_transcript_warm_
     CountingMockTTS.calls.clear()
 
     env = {"ROOT": ws, "HW": {"cuda": False, "nvenc": False}}
-    exec_notebook_cell("NB01*.ipynb", "Cấu hình Job Remake", env, {'ASPECT_RATIO = "9:16"': 'ASPECT_RATIO = "16:9"'})
+    exec_notebook_cell("NB01*.ipynb", "Cấu hình Job Remake", env)
+    env["ASPECT_RATIO"] = "16:9"
     try:
         job = env["JOB_DIR"]
         src_video = make_test_mp4(job / "input.mp4", seconds=2.4, color=(30, 60, 90), freq=330.0)

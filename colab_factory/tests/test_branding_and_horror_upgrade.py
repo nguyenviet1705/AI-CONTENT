@@ -441,6 +441,7 @@ def test_nb01_optional_directives_in_translated_srt(tmp_path: Path):
 
     env = {"ROOT": ws, "HW": {"cuda": False, "nvenc": False}}
     exec_notebook_cell("NB01*.ipynb", "Cấu hình Job Remake", env)
+    env["CHANNEL_WATERMARK"] = env["_BRAND_DEFAULT_NAME"]
     try:
         job = env["JOB_DIR"]
         src_video = make_test_mp4(job / "input.mp4", seconds=2.4, color=(40, 55, 80))
@@ -460,9 +461,9 @@ def test_nb01_optional_directives_in_translated_srt(tmp_path: Path):
             exec_notebook_cell("NB01*.ipynb", "Bước 3: Thay Nhạc Nền Sạch", env)
 
         assert len(CountingMockTTS.calls) == 1
-        assert CountingMockTTS.calls[0][0] == "Quang Sơn"
+        assert Path(CountingMockTTS.calls[0][0]).name == "giong-ai-chuan.mp3"
         assert CountingMockTTS.calls[0][1] == "Câu thoại Việt hóa ngắn gọn."
-        assert env["eff_narrator"] == "Quang Sơn"
+        assert env["FIXED_VOICE_NAME"] == "giong-ai-chuan.mp3"
         assert env["eff_aspect"] == "16:9"
         assert abs(env["eff_music_db"] - (-25.0)) < 1e-6
         assert env["wm_text"] == "PHIM TÓM TẮT"
@@ -700,7 +701,7 @@ def test_nb01_hardsub_blur_bottom_actually_blurs_16x9_inside_9x16_plus_shorts_su
     )
 
 
-def test_nb01_multispeaker_f0_hints_prompt_and_role_dubbing_with_per_line_cache(tmp_path: Path):
+def test_legacy_f0_hints_and_nb01_fixed_voice_cache(tmp_path: Path):
     import numpy as np
     import soundfile as sf
     from studio_core import tts_vieneu
@@ -729,19 +730,12 @@ def test_nb01_multispeaker_f0_hints_prompt_and_role_dubbing_with_per_line_cache(
     assert "[NAM1]" in ptxt and "[NU1]" in ptxt and "[CAST_GIA: Thục Đoan]" in ptxt
     assert "giọng trầm/Nam" in ptxt and "giọng cao/Nữ" in ptxt
 
-    # 2. End-to-end NB01 multi-speaker dubbing + dynamic [CAST_*] + clean subtitles + 1-line edit cache reuse!
+    # 2. NB01 uses the fixed voice and strips tags from legacy SRTs.
     ws = init_test_workspace(tmp_path)
     CountingMockTTS.calls.clear()
     env = {"ROOT": ws, "HW": {"cuda": False, "nvenc": False}}
-    exec_notebook_cell(
-        "NB01*.ipynb",
-        "Cấu hình Job Remake",
-        env,
-        {
-            "MULTI_SPEAKER_MODE = False": "MULTI_SPEAKER_MODE = True",
-            'ASPECT_RATIO = "9:16"': 'ASPECT_RATIO = "16:9"',
-        },
-    )
+    exec_notebook_cell("NB01*.ipynb", "Cấu hình Job Remake", env)
+    env["ASPECT_RATIO"] = "16:9"
     try:
         job = env["JOB_DIR"]
         src_video = make_test_mp4(job / "input.mp4", seconds=6.0, color=(40, 60, 90))
@@ -760,8 +754,8 @@ def test_nb01_multispeaker_f0_hints_prompt_and_role_dubbing_with_per_line_cache(
             exec_notebook_cell("NB01*.ipynb", "Bước 2: Lồng Tiếng Việt", env)
             exec_notebook_cell("NB01*.ipynb", "Bước 3: Thay Nhạc Nền Sạch", env)
 
-        voices_called = {v for v, _ in CountingMockTTS.calls}
-        assert voices_called == {"Hải Đăng", "Ngọc Huyền", "Thục Đoan", "Minh Đức"}, f"Got voices: {voices_called}"
+        voices_called = {Path(v).name for v, _ in CountingMockTTS.calls}
+        assert voices_called == {"giong-ai-chuan.mp3"}
 
         # Subtitles MUST be completely clean (zero [NAM1]/[NU1]/[GIA]/[BOSS] tags!)
         sub_texts = [s["text"] for s in env["aligned_subs"]]
@@ -775,7 +769,7 @@ def test_nb01_multispeaker_f0_hints_prompt_and_role_dubbing_with_per_line_cache(
         assert "[NAM1]" not in srt_out and "[NU1]" not in srt_out and "[BOSS]" not in srt_out
         assert full_decode_ok(env["out_mp4"])[0]
 
-        # 3. Fix ONLY line 1 role ([NAM1] -> [NAM2]) -> ONLY 1 line re-synthesized (3 unchanged lines hit cache!)
+        # 3. Editing a legacy voice tag leaves the synthesized line reusable.
         CountingMockTTS.calls.clear()
         srt_p.write_text(
             "[CAST_GIA: Thục Đoan]\n"
@@ -789,8 +783,7 @@ def test_nb01_multispeaker_f0_hints_prompt_and_role_dubbing_with_per_line_cache(
         with patch.object(tts_vieneu, "VieNeuEngine", CountingMockTTS):
             exec_notebook_cell("NB01*.ipynb", "Bước 2: Lồng Tiếng Việt", env)
 
-        assert len(CountingMockTTS.calls) == 1, f"Expected ONLY 1 re-synthesized line, got {CountingMockTTS.calls}"
-        assert CountingMockTTS.calls[0] == ("Quang Sơn", "Cô chạy đi đâu giữa đêm?")
+        assert CountingMockTTS.calls == []
     finally:
         env["CKPT"].release_lock()
 
@@ -831,7 +824,7 @@ def test_nb01_polish_colon_role_cleanup_qa_linter_horror_fx_and_16x9_hook_guard(
     assert _build_top_hook_filters("ĐỪNG MỞ CỬA", ws, aspect="16:9") == []
     assert len(_build_top_hook_filters("ĐỪNG MỞ CỬA", ws, aspect="9:16")) >= 1
 
-    # 5. End-to-end NB01 horror film run: [WHISPER]/[RADIO]/dark_room_fx + horror music bed selection
+    # 5. The horror style applies the room effect and strips legacy voice effect tags.
     CountingMockTTS.calls.clear()
     fx_calls = []
     orig_apply_fx = tts_vieneu.apply_voice_fx
@@ -847,9 +840,9 @@ def test_nb01_polish_colon_role_cleanup_qa_linter_horror_fx_and_16x9_hook_guard(
         env,
         {
             'TRANSLATION_STYLE = "Review phim cuốn hút (review_cuon)"': 'TRANSLATION_STYLE = "Phim AI kinh dị / Quái đàm (kinh_di)"',
-            'ASPECT_RATIO = "9:16"': 'ASPECT_RATIO = "16:9"',
         },
     )
+    env["ASPECT_RATIO"] = "16:9"
     try:
         job = env["JOB_DIR"]
         src_video = make_test_mp4(job / "input.mp4", seconds=4.5, color=(20, 25, 35))
@@ -870,8 +863,7 @@ def test_nb01_polish_colon_role_cleanup_qa_linter_horror_fx_and_16x9_hook_guard(
 
         assert env["srt_qa_warnings"] == []
         assert any(c.get("dark_room_fx") is True for c in fx_calls)
-        assert any(c.get("whisper_fx") is True for c in fx_calls)
-        assert any(c.get("radio_fx") is True for c in fx_calls)
+        assert all(not c.get("whisper_fx") and not c.get("radio_fx") for c in fx_calls)
         assert env["clean_music"].name == "starter_heavy_horror_drone.wav"
         assert [s["text"] for s in env["aligned_subs"]] == [
             "Đêm khuya căn phòng bỗng lạnh toát.",

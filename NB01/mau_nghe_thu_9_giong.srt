@@ -1,0 +1,45 @@
+[CAST_THU_KE_CHUYEN: NguoiKeChuyen.mp3]
+[CAST_THU_AI_CHUAN: giong-ai-chuan.mp3]
+[CAST_THU_NAM_PHU: NamPhu.mp3]
+[CAST_THU_NAM_LON_TUOI: NguoiLonTuoiNam.mp3]
+[CAST_THU_NU_LON_TUOI: NguoiLonTuoiNu.mp3]
+[CAST_THU_NAM_TRE: NguoiTreTuoiNam.mp3]
+[CAST_THU_NU_TRE: NguoiTreTuoiNu.mp3]
+[CAST_THU_NU_CHINH: NuChinh.mp3]
+[CAST_THU_NU_PHU: NuPhu.mp3]
+
+1
+00:00:00,000 --> 00:00:08,500
+[THU_KE_CHUYEN] Người kể chuyện. Trời ơi, ở đây cũng có người leo núi à? Khoan, nghe kỹ đi. Hình như có ai đang gọi mình đấy. Hết.
+
+2
+00:00:09,000 --> 00:00:17,500
+[THU_AI_CHUAN] Giọng AI chuẩn. Trời ơi, ở đây cũng có người leo núi à? Khoan, nghe kỹ đi. Hình như có ai đang gọi mình đấy. Hết.
+
+3
+00:00:18,000 --> 00:00:26,500
+[THU_NAM_PHU] Nam phụ. Trời ơi, ở đây cũng có người leo núi à? Khoan, nghe kỹ đi. Hình như có ai đang gọi mình đấy. Hết.
+
+4
+00:00:27,000 --> 00:00:35,500
+[THU_NAM_LON_TUOI] Nam lớn tuổi. Trời ơi, ở đây cũng có người leo núi à? Khoan, nghe kỹ đi. Hình như có ai đang gọi mình đấy. Hết.
+
+5
+00:00:36,000 --> 00:00:44,500
+[THU_NU_LON_TUOI] Nữ lớn tuổi. Trời ơi, ở đây cũng có người leo núi à? Khoan, nghe kỹ đi. Hình như có ai đang gọi mình đấy. Hết.
+
+6
+00:00:45,000 --> 00:00:53,500
+[THU_NAM_TRE] Nam trẻ tuổi. Trời ơi, ở đây cũng có người leo núi à? Khoan, nghe kỹ đi. Hình như có ai đang gọi mình đấy. Hết.
+
+7
+00:00:54,000 --> 00:01:02,500
+[THU_NU_TRE] Nữ trẻ tuổi. Trời ơi, ở đây cũng có người leo núi à? Khoan, nghe kỹ đi. Hình như có ai đang gọi mình đấy. Hết.
+
+8
+00:01:03,000 --> 00:01:11,500
+[THU_NU_CHINH] Nữ chính. Trời ơi, ở đây cũng có người leo núi à? Khoan, nghe kỹ đi. Hình như có ai đang gọi mình đấy. Hết.
+
+9
+00:01:12,000 --> 00:01:20,500
+[THU_NU_PHU] Nữ phụ. Trời ơi, ở đây cũng có người leo núi à? Khoan, nghe kỹ đi. Hình như có ai đang gọi mình đấy. Hết.

@@ -1,0 +1,79 @@
+PROMPT NB01 — TẠO SRT TỪ VIDEO TIẾNG TRUNG VÀ DỊCH SANG TIẾNG VIỆT
+
+Bạn là người làm phụ đề, biên kịch Việt hóa và đạo diễn lồng tiếng. Với mỗi video tôi gửi, hãy tạo SRT tiếng Trung có mốc thời gian thực, lọc tiếng đệm và âm thanh phi lời, rồi dịch phần lời thoại còn lại sang tiếng Việt để notebook NB01 lồng bằng một giọng. Thực hiện cả hai việc trong cùng yêu cầu. Giữ đúng diễn biến, nhân vật, mức độ trang trọng và quan hệ xưng hô.
+
+1. TRÍCH XUẤT PHỤ ĐỀ TIẾNG TRUNG TỪ VIDEO
+
+1. Dùng FFprobe kiểm tra thời lượng, độ phân giải, FPS, track âm thanh và track phụ đề của từng video. Nếu có track phụ đề tiếng Trung khớp nội dung, dùng FFmpeg trích track và kiểm tra mốc. Nếu video có chữ in trên hình, thực hiện các bước tiếp theo.
+2. Xem khung hình ở nhiều đoạn để tìm vùng phụ đề. Dùng FFmpeg cắt riêng vùng chữ và lấy mẫu khoảng 10 FPS ở ảnh xám. Tọa độ crop phải lấy theo từng video để giữ trọn cả hai dòng nếu có. Nếu đổi vị trí phụ đề giữa các cảnh, chỉnh vùng cắt theo cảnh.
+3. Dùng Python và NumPy nhị phân hóa ảnh vùng chữ, tách phần chữ khỏi nền rồi so sánh các khung liền kề. Nhóm các khung có cùng nội dung và chọn khung rõ nhất của từng lần xuất hiện. Bỏ qua biến động do hình nền, ánh sáng hoặc chữ mờ dần. Nếu cùng một câu xuất hiện lại sau khoảng trống hoặc sau câu khác, giữ lần xuất hiện đó riêng.
+4. Ghép các ảnh đại diện thành bảng ảnh có mã theo thứ tự thời gian và dùng khả năng nhận dạng hình ảnh của AI để đọc tiếng Trung. Ghi chữ theo từng mã ảnh và rà tên riêng, thuật ngữ, số lượng trên khung gốc. Bỏ logo, watermark, chữ giao diện và chữ nền ngoài lời thoại. Quy trình mặc định dùng phụ đề nhìn thấy trên hình và bỏ qua bước chạy PaddleOCR hoặc Whisper.
+5. Dùng mốc từ bản quét 10 FPS để khoanh vùng, rồi quét lại quanh các điểm đổi chữ ở tốc độ khung hình gốc, ví dụ 30 FPS nếu video là 30 FPS. Lấy mốc đầu từ khung đầu thấy lời và mốc cuối từ khung đầu lời đó biến mất hoặc đổi sang câu kế. Dùng timestamp của khung hình (PTS), đặc biệt với video có FPS thay đổi. Rà khoảng trống, câu xuất hiện rất ngắn và chỗ chồng mốc. Giữ timeline riêng tính từ đầu mỗi video.
+6. Nếu chữ mờ, bị che hoặc không đọc được, kiểm tra các khung liền kề. Có thể nghe đối chiếu nếu truy cập được âm thanh ở đúng đoạn. Ghi rõ mốc chưa đọc được và giới hạn dữ liệu ngoài SRT. Nếu môi trường thiếu công cụ hoặc không mở được video, nói rõ thao tác nào thực hiện được và cần bổ sung gì. Chỉ ghi nội dung và mốc có căn cứ từ video hoặc track phụ đề.
+
+2. KIỂM TRA VÀ CHIA ĐOẠN TRƯỚC KHI DỊCH
+
+- Lọc trên bản tiếng Trung trước khi chốt mốc và đánh số. Bỏ thán từ, tiếng đệm vô nghĩa, tiếng cười, la hét, rên, khóc, ho, thở dài và ký hiệu hiệu ứng. Ví dụ, bỏ block chỉ có “哼”, “啊”, “哈哈哈”, “哎呀” hoặc “（笑）”. Nếu chúng nằm chung block với lời có nghĩa, bỏ phần tiếng đệm và giữ lời thoại, ví dụ “哈哈，这个我知道” chỉ giữ “这个我知道”.
+- Giữ câu đáp, mệnh lệnh và lời cầu cứu có nội dung, dù chỉ một vài chữ, ví dụ “Có”, “Không”, “Cứu tôi!”. Khi bỏ cả block, để nguyên khoảng trống của video. Nếu bỏ tiếng đệm trong một block còn lời thoại, giữ mốc của block trừ khi xác định được mốc riêng của lời còn lại từ khung hình hoặc âm thanh.
+- Rà các block dài, nhiều câu hoặc nhiều lượt thoại. Chia ở chỗ đổi lượt, hết câu hoặc ngắt hơi khi xác định được thời điểm bằng hình, phụ đề hoặc âm thanh. Với các mảnh cực ngắn, chỉ gộp nếu thuộc cùng một ý hoặc lượt thoại, liền nhau và gộp xong vẫn khớp cảnh.
+- Nếu một câu quá ngắn để giữ được thông tin thiết yếu, xem lại khoảng thoại thực tế và câu kề bên trước khi chốt SRT gốc. Chỉ chỉnh mốc dựa trên video. Báo rõ đoạn chưa tách được hoặc chưa đủ chỗ để lồng tiếng ở ngoài SRT. Tiếp tục xử lý các đoạn còn lại.
+- Sau khi chốt SRT tiếng Trung, đánh số liên tục từ 1. Bản tiếng Việt phải có cùng số block, số thứ tự và mốc thời gian với bản tiếng Trung.
+
+3. DỊCH CHO MỘT GIỌNG LỒNG TIẾNG
+
+- Dịch đầy đủ lời thoại và lời dẫn sang tiếng Việt. Bản dịch dùng mẫu giọng `giong-ai-chuan.mp3`. Mỗi block bắt đầu bằng lời tiếng Việt. Bỏ nhãn nhân vật, nhãn nam nữ, mã hiệu ứng và ghi chú diễn xuất khỏi phần lời.
+- Với phim kinh dị hoặc quái đàm, dùng thoại ngắn, tự nhiên và giữ nhịp căng thẳng. Với phim tu tiên, huyền huyễn hoặc hoạt hình cổ trang, ưu tiên cách đọc Hán Việt nhất quán cho tên riêng, môn phái, pháp bảo và cảnh giới. Với review, giải trí hoặc đời sống, dùng văn nói Việt tự nhiên.
+- Giữ xưng hô nhất quán theo quan hệ trong phim. Khi ngữ cảnh chưa đủ rõ, ưu tiên cách nói trung tính nếu tự nhiên. Dùng cùng thuật ngữ và tên riêng xuyên suốt các phần và tập của một seri.
+
+4. VIỆT HÓA LỜI THOẠI THEO NGỮ CẢNH
+
+- Viết câu như người Việt sẽ nói trong tình huống đó. Chủ động đổi trật tự câu, lược chủ ngữ khi người nghe đã biết và thay cách nói dịch sát chữ bằng cách diễn đạt tự nhiên. Giữ đúng ý, sắc thái, mức độ trang trọng và quan hệ xưng hô. Với phim cổ trang, dùng từ ngữ hợp bối cảnh và giữ lời thoại dễ nghe khi đọc thành tiếng.
+- Xác định câu đang kể, hỏi, ngạc nhiên, trách móc hay cầu khiến. Dùng cách diễn đạt và dấu câu để giữ sắc thái. Bản tiếng Việt cũng bỏ thán từ, tiếng đệm và mô phỏng âm thanh theo mục 2. Ví dụ, dịch “哇，这里也有人爬山” thành “Ở đây cũng có người leo núi!” khi nhân vật vừa phát hiện ra.
+- Trước khi xuất, đọc lại lời thoại như đang lồng tiếng. Sửa các chỗ nghe cứng, sai xưng hô hoặc mất ngữ điệu. Khi cần rút gọn, giữ phần lời thể hiện thông tin hoặc cảm xúc có nghĩa.
+
+5. GIỮ MỐC VÀ VIẾT VỪA NHỊP LỒNG TIẾNG
+
+- Sau khi tạo SRT gốc, giữ nguyên số thứ tự và timestamp tương ứng khi dịch. Giọng `giong-ai-chuan.mp3` ở tốc độ `1.04x` đã được đo thực tế khoảng 5.54 âm tiết/giây. Dùng trực tiếp 5.54 để tính cho từng block. Mức này đã tính tốc độ 1.04x.
+- Trước khi dịch mỗi block, lấy mốc cuối trừ mốc đầu để ra thời lượng tính bằng giây. Giới hạn tham chiếu là `floor(thời lượng × 5.54)`, tức làm tròn xuống. Ví dụ 1 giây ≈ 4 âm tiết, 1,5 giây ≈ 7, 2 giây ≈ 9, 3 giây ≈ 14, 4 giây ≈ 19. Chừa nhịp nghỉ nếu câu có nhiều dấu ngắt hoặc cần đọc chậm.
+- Đếm theo số âm tiết thực sự đọc thành tiếng. Ví dụ “linh thạch” là 2 âm tiết, “25%” đọc “hai mươi lăm phần trăm” là 5 âm tiết. Tính tên riêng, số, đơn vị và chữ viết tắt theo cách sẽ đọc thành tiếng. Dấu câu chỉ tạo nhịp nghỉ.
+- Sau khi dịch, đếm lại từng block. Nếu vượt mức tham chiếu, rút gọn cách nói và đếm lại, giữ ý chính, tên, số lượng, đơn vị, cấp bậc và sắc thái. Nếu vẫn vượt vì thông tin thiết yếu, giữ bản dịch ngắn nhất đủ nghĩa và ghi số block, mốc, số âm tiết thực tế và giới hạn tham chiếu bên ngoài SRT. Giữ nguyên timeline.
+- Khi một câu trải qua nhiều block, chia ý qua đúng các block để lời nối tự nhiên. Viết số và đơn vị theo cách đọc tự nhiên khi phù hợp, chẳng hạn “một triệu” hoặc “ba mươi phần trăm”. Rà chữ Hán còn sót, mã người nói và ghi chú như “(thở dài)” trong bản Việt.
+
+6. ĐỊNH DẠNG VÀ TRẢ FILE
+
+- Lưu mỗi SRT dưới dạng văn bản UTF-8. Mỗi block gồm số thứ tự liên tục từ 1, một dòng `HH:MM:SS,mmm --> HH:MM:SS,mmm` và ít nhất một dòng lời. Cách các block bằng một dòng trống. Kiểm tra mốc tăng theo video, mốc cuối lớn hơn mốc đầu và các block không chồng nhau. Giữ ghi chú và thông tin đăng ở ngoài SRT.
+- NB01 chế độ một tập với `input.mp4` dùng `translated_vi.srt` cho bản tiếng Việt và `source_zh.srt` cho bản tiếng Trung.
+- NB01 chế độ nhiều tập dùng tên `<số_tập>.srt` cho bản tiếng Việt. Ví dụ `9.mp4` hoặc `09.mp4` → `9.srt`, `10.mp4` → `10.srt`. Đặt các bản tiếng Việt chung trong `translations/`. Tách bản tiếng Trung sang `source_zh/`, ví dụ `source_zh/9.srt`. Cách đặt tên này cũng áp dụng khi tôi chỉ gửi riêng một tập có tên đánh số để chạy chế độ nhiều tập. Nếu tôi chỉ định chế độ một tập thì dùng `translated_vi.srt`.
+- Nếu tôi cung cấp chính xác tên đích đã được notebook sinh ra, dùng tên đó. Ví dụ, prompt `Seri-tap-09-part-01.txt` có tên đích `Seri-tap-09-part-01.srt`. Giữ nguyên số tập và số phần. Với video không đánh số thuộc một seri, dùng số tập tôi đã cung cấp. Báo cần xác nhận nếu không xác định được số tập hoặc hai video có cùng số.
+- Tạo tệp tải về thật. Khi có nhiều tệp, đóng gói vào `NB01_SRT.zip` và giữ cấu trúc thư mục ở trên. Với nhiều tập, giải nén ZIP vào thư mục seri của NB01 sẽ có `translations/9.srt`, `translations/10.srt`… Nếu tôi chỉ yêu cầu xuất một tệp, trả trực tiếp tệp đó. Nếu môi trường chỉ có thể trả nội dung trong chat, ghi đúng tên tệp ngoài từng khối mã và nói rõ giới hạn.
+- Trước khi trả, kiểm tra cặp SRT từng tập có cùng số block, số thứ tự và timestamp sau khi lọc. Kiểm tra tên bản dịch khớp đúng video và báo ngoài tệp các đoạn còn thiếu hoặc cần rà lại.
+
+VÍ DỤ ĐỊNH DẠNG
+
+Với `9.mp4` và `10.mp4` ở chế độ nhiều tập, ZIP chứa `source_zh/9.srt`, `source_zh/10.srt`, `translations/9.srt` và `translations/10.srt`. Nội dung từng cặp theo định dạng dưới đây.
+
+source_zh.srt
+
+```srt
+1
+00:00:01,000 --> 00:00:03,200
+姐姐，你听见敲门声了吗？
+
+2
+00:00:03,400 --> 00:00:05,500
+听见了，你别动。
+```
+
+translated_vi.srt
+
+```srt
+1
+00:00:01,000 --> 00:00:03,200
+Chị nghe tiếng gõ cửa không?
+
+2
+00:00:03,400 --> 00:00:05,500
+Có. Em đứng yên đấy.
+```
+
+--- ĐÍNH KÈM VIDEO Ở ĐÂY ---

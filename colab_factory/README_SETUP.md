@@ -20,11 +20,20 @@ Hệ thống này được thiết kế tối ưu cho **Google Colab Free (GPU T
    - **Ưu tiên #3 (Audio truyện bình thường):** `notebooks/NB03_Audiobook_Story_Factory.ipynb`
 4. Trong mỗi Notebook trên Colab, luôn chọn **Runtime → Change runtime type → T4 GPU** trước khi bấm chạy.
 
-### Lồng tiếng đa nhân vật trong NB01
+### NB01 một giọng và NB01 nhiều tập
 
-Bật `MULTI_SPEAKER_MODE` và giữ `USE_NEMOTRON_DIARIZATION` ở trạng thái bật. Bước 1 chạy Nemotron-3 trên CPU để gán mã người nói riêng cho từng video, tối đa 8 người mỗi lượt phân tích. Lần đầu, NB01 lấy model GGUF từ `Nemotron-3-Diarization/` ở thư mục gốc nếu đã có bản đúng phiên bản, hoặc tự tải bản NVIDIA vào `assets/models/nemotron3/`. Gói NeMo Speech cho Colab Linux x86-64 cũng tự tải, riêng với môi trường Python đang dùng cho Whisper và VieNeu.
+Đặt `giong-ai-chuan.mp3` vào `AI_CONTENT_STUDIO/assets/voice_samples/`. Cả hai bản dùng mẫu này cho toàn bộ lời thoại. Prompt dịch tạo từ Bước 1 yêu cầu SRT một giọng và có thể lưu trực tiếp cho Bước 2.
 
-Chọn giọng cho `[NAM_TRE]`, `[NU_TRE]`, `[NAM_GIA]`, `[NU_GIA]` trên form hoặc dùng thẻ đầu SRT như `[CAST_NU_GIA: Thục Đoan]`. Gửi các prompt của cùng video trong cùng cuộc trò chuyện ChatGPT để giữ bảng vai. Lưu nội dung bên trong khối SRT vào file dịch. Dùng dòng **Cần nghe lại** của ChatGPT để đối chiếu các câu chưa rõ người nói với video gốc.
+- Với một video, mở `NB01_China_Video_Remake.ipynb` và dùng thư mục job như trước.
+- Với nhiều tập, mở `NB01_Series_Video_Remake.ipynb`. Đặt `1.mp4`, `2.mp4`… vào `jobs/01_remake/Seri/`. Nhập `10`, `1-11` hoặc `2,5,10` vào `EPISODES`. Để trống để chạy tất cả các MP4 đánh số.
+- Trong bản nhiều tập, Bước 1 gom prompt dịch vào `Seri/prompts_for_gpt/`. Lưu tất cả bản dịch vào `Seri/translations/`, giữ nguyên tên gốc của prompt và đổi đuôi thành `.srt`. Ví dụ, lưu bản dịch của `Seri-tap-03-part-01.txt` thành `Seri-tap-03-part-01.srt`. Điền `VIDEO_CODE` để đổi phần `Seri` ở đầu tên.
+- Bước 2 tự lấy đủ các phần SRT của từng tập đã chọn. Bước 3 xuất MP4 và SRT hoàn chỉnh trong `Seri/_jobs/<số tập>/`.
+
+### Thử OCR First và so thời gian
+
+- Trong ô cấu hình, để `OCR_FIRST` tắt để chạy Whisper như thường lệ. Bật để OCR vùng phụ đề tiếng Trung và dùng Whisper cho những vùng VAD phát hiện còn thiếu lời. Nếu OCR không cho phụ đề đủ tin cậy, notebook báo và chạy Whisper cho tập đó.
+- Để so tập 10, đặt `EPISODES = "10"` và `TRIAL_NAME = "tap10"`. Chạy Bước 1–3 hai lần với cùng cài đặt, một lần tắt và một lần bật `OCR_FIRST`. Mỗi lần có prompt, thư mục dịch và checkpoint riêng trong `Seri/_trials/`. Bản một video lưu lần thử trong `_trials/` dưới thư mục job gốc.
+- Bước 3 báo tổng số giây tự động của Bước 1–3. Ghi riêng thời gian dịch và rà nếu muốn so tổng thời gian sản xuất. Lượt OCR đầu tiên có thể tính cả thời gian cài thư viện và tải model.
 
 ---
 

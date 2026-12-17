@@ -11,13 +11,15 @@ from __future__ import annotations
 import math
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
 
 DEFAULT_ZH_CTC_MODEL = "jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn"
 _HANZI_RE = re.compile(r"[\u4e00-\u9fff]")
+LONG_WHISPER_CUE_SEC = 12.0
+_TimedWord = Tuple[str, float, float]
 
 
 def _viterbi_ctc_align(
@@ -302,6 +304,116 @@ def snap_segments_to_voice_activity(
     return out_segs, stats
 
 
+def _timed_words(words: Iterable[Any], offset: float = 0.0) -> List[_TimedWord]:
+    result = []
+    for word in words:
+        text = str(getattr(word, "word", "") or "")
+        start = getattr(word, "start", None)
+        end = getattr(word, "end", None)
+        if text.strip() and start is not None and end is not None:
+            start, end = float(start) + offset, float(end) + offset
+            if math.isfinite(start) and math.isfinite(end) and end >= start:
+                result.append((text, start, end))
+    return result
+
+
+def _split_long_whisper_cue(
+    cue: Dict[str, Any], timed_words: List[_TimedWord],
+) -> List[Dict[str, Any]]:
+    """Tách ở biên từ và giữ nguyên chữ của cue gốc."""
+    text = str(cue["text"])
+    positions = [i for i, char in enumerate(text) if char.isalnum()]
+    words = []
+    offsets = [0]
+    recognized = []
+    for word, start, end in timed_words:
+        chars = "".join(char for char in word if char.isalnum())
+        if chars:
+            recognized.append(chars)
+            offsets.append(offsets[-1] + len(chars))
+            words.append((start, end))
+    if len(words) < 2 or "".join(recognized) != "".join(text[i] for i in positions):
+        return [cue]
+
+    if any(
+        following[0] < previous[0] or following[1] < previous[1]
+        for previous, following in zip(words, words[1:])
+    ):
+        return [cue]
+
+    text_bounds = [0, *(positions[i] for i in offsets[1:-1]), len(text)]
+    cue_start, cue_end = float(cue["start"]), float(cue["end"])
+    parts = []
+    first = 0
+    while first < len(words):
+        start = max(cue_start, words[first][0])
+        last = len(words)
+        if min(cue_end, words[-1][1]) - start > 10.0:
+            candidates = []
+            for split in range(first + 1, len(words)):
+                end = min(words[split - 1][1], words[split][0])
+                span = end - start
+                if span > 10.0:
+                    break
+                if span < 0.12:
+                    continue
+                suffix = text[text_bounds[split - 1]:text_bounds[split]].rstrip()
+                gap = words[split][0] - words[split - 1][1]
+                at_sentence = suffix.endswith(tuple("。！？!?…"))
+                at_clause = suffix.endswith(tuple("，、；：,;:"))
+                good_span = span >= 2.0 and cue_end - words[split][0] >= 0.75
+                natural_break = 2 if at_sentence or gap >= 0.24 else int(at_clause)
+                candidates.append(((good_span, natural_break, -abs(span - 7.0)), split))
+            if not candidates:
+                return [cue]
+            last = max(candidates)[1]
+
+        end = min(cue_end, words[last - 1][1])
+        if last < len(words):
+            end = min(end, words[last][0])
+        if end < start + 0.08 or end - start > 10.0:
+            return [cue]
+        parts.append({
+            **cue,
+            "start": round(start, 3),
+            "end": round(end, 3),
+            "text": text[text_bounds[first]:text_bounds[last]].strip(),
+        })
+        first = last
+    return parts
+
+
+def repair_cached_whisper_cues(
+    segments: List[Dict[str, Any]],
+    recognize_window: Callable[[float, float], Iterable[Any]],
+) -> Tuple[List[Dict[str, Any]], List[int], List[int]]:
+    """Dùng mốc từ nhận diện trong từng vùng dài để chia transcript đã lưu."""
+    out = []
+    repaired = []
+    unresolved = []
+    for segment in segments:
+        start, end = float(segment["start"]), float(segment["end"])
+        if end - start <= LONG_WHISPER_CUE_SEC:
+            out.append(segment)
+            continue
+
+        offset = max(0.0, start - 0.35)
+        words = []
+        for raw in recognize_window(offset, end + 0.35):
+            words.extend(_timed_words(getattr(raw, "words", None) or (), offset))
+        inside = [word for word in words if start <= (word[1] + word[2]) / 2 < end]
+        parts = _split_long_whisper_cue(segment, inside)
+        if parts == [segment]:
+            unresolved.append(segment["id"])
+        else:
+            repaired.append(segment["id"])
+        out.extend(parts)
+
+    if repaired:
+        out = [{**segment, "id": i} for i, segment in enumerate(out, 1)]
+    return out, repaired, unresolved
+
+
 def extract_whisper_word_refined_segments(raw_segments: Any) -> List[Dict[str, Any]]:
     """Chuyển đầu ra Faster-Whisper (đã bật word_timestamps=True) sang danh sách segment chuẩn mốc từ đầu/cuối.
 
@@ -315,24 +427,18 @@ def extract_whisper_word_refined_segments(raw_segments: Any) -> List[Dict[str, A
             continue
         start_t = float(getattr(s, "start", 0.0))
         end_t = float(getattr(s, "end", start_t + 0.3))
-        words = getattr(s, "words", None)
+        words = _timed_words(getattr(s, "words", None) or ())
         if words:
-            valid_w = [
-                w for w in words
-                if str(getattr(w, "word", "") or "").strip()
-                and getattr(w, "start", None) is not None
-                and getattr(w, "end", None) is not None
-            ]
-            if valid_w:
-                w_start = float(valid_w[0].start)
-                w_end = float(valid_w[-1].end)
-                if w_end > w_start + 0.04:
-                    start_t = w_start
-                    end_t = w_end
-        out.append({
-            "id": len(out) + 1,
+            w_start, w_end = words[0][1], words[-1][2]
+            if w_end > w_start + 0.04:
+                start_t, end_t = w_start, w_end
+        cue = {
             "start": round(max(0.0, start_t), 3),
             "end": round(max(start_t + 0.08, end_t), 3),
             "text": txt,
-        })
-    return out
+        }
+        if cue["end"] - cue["start"] > LONG_WHISPER_CUE_SEC:
+            out.extend(_split_long_whisper_cue(cue, words))
+        else:
+            out.append(cue)
+    return [{**cue, "id": i} for i, cue in enumerate(out, 1)]

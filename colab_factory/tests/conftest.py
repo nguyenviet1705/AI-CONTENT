@@ -120,6 +120,9 @@ def init_test_workspace(tmp_path: Path) -> Path:
         ensure_starter_audio_pack(cache_root)
         _CACHED_STARTER_ASSETS = cache_root / "assets"
     shutil.copytree(_CACHED_STARTER_ASSETS, ws / "assets", dirs_exist_ok=True)
+    voice_sample = ws / "assets" / "voice_samples" / "giong-ai-chuan.mp3"
+    voice_sample.parent.mkdir(parents=True, exist_ok=True)
+    voice_sample.write_bytes(b"fixed voice fixture for mocked VieNeu")
     return ws
 
 
@@ -155,7 +158,7 @@ class CountingMockTTS:
 
 
 def load_notebook_cells(nb_glob: str) -> Tuple[Path, List[dict]]:
-    nb_path = next((FACTORY_ROOT / "notebooks").glob(nb_glob))
+    nb_path = next(iter(sorted((FACTORY_ROOT / "notebooks").glob(nb_glob))))
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     return nb_path, nb["cells"]
 

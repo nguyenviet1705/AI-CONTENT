@@ -180,85 +180,32 @@ class VieNeuEngine:
         print(f"[TTS] Đã khởi tạo VieNeu-TTS v3 Turbo (48kHz) | batch_size={batch_size}")
 
     def register_voice_clone(self, voice_name: str, ref_audio_path: str | Path) -> str:
-        """Đăng ký giọng clone từ file mẫu 3–10 giây (tự đổi .mp3/.m4a sang .wav PCM sạch bằng FFmpeg)."""
+        """Đăng ký giọng clone từ file mẫu 3–8 giây (tự lọc ồn)."""
         ref_path = Path(ref_audio_path)
         if not ref_path.exists():
             raise FileNotFoundError(f"Không tìm thấy file giọng mẫu để clone: {ref_path}")
         if voice_name not in self.registered_clones:
-            usable_ref = ref_path
-            if ref_path.suffix.lower() != ".wav":
-                cache_dir = ref_path.parent / "_wav_cache"
-                cache_dir.mkdir(parents=True, exist_ok=True)
-                wav_ref = cache_dir / f"{ref_path.stem}_{hash_file(ref_path)[:10]}.wav"
-                if not wav_ref.exists() or wav_ref.stat().st_size < 1000:
-                    with staged_output(wav_ref, kind="wav", use_ffprobe=False) as staged_wav:
-                        run_ffmpeg(
-                            [
-                                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                                "-i", str(ref_path), "-vn", "-ar", str(SAMPLE_RATE), "-ac", "1",
-                                "-c:a", "pcm_s16le", str(staged_wav),
-                            ],
-                            "ConvertVoiceSampleToWAV",
-                        )
-                usable_ref = wav_ref
-            self.tts.add_voice(voice_name, str(usable_ref))
-            self.registered_clones[voice_name] = str(usable_ref)
+            self.tts.add_voice(voice_name, str(ref_path))
+            self.registered_clones[voice_name] = str(ref_path)
             print(f"[TTS] Đã đăng ký giọng clone '{voice_name}' từ {ref_path.name}")
         return voice_name
 
     def resolve_voice(self, voice_spec: str, voice_samples_dir: Optional[Path] = None) -> Tuple[Optional[str], Optional[str]]:
-        """Tìm file giọng ngoài (.wav/.mp3/.m4a/.flac/.ogg) không phân biệt hoa/thường trong voice_samples/ (và assets/); ngược lại dùng preset."""
+        """Nếu voice_spec là tên file .wav/.mp3 trong voice_samples_dir -> clone; ngược lại dùng preset."""
         if not voice_spec:
             return "Quang Sơn", None
-        spec = str(voice_spec).strip()
-        audio_exts = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac"}
-
-        p = Path(spec)
+        p = Path(voice_spec)
         if p.exists() and p.is_file():
-            name = f"clone_{p.stem.lower()}"
+            name = f"clone_{p.stem}"
             self.register_voice_clone(name, p)
-            return name, self.registered_clones[name]
-
-        search_dirs: List[Path] = []
+            return name, str(p)
         if voice_samples_dir is not None:
-            search_dirs.append(Path(voice_samples_dir))
-            # Hỗ trợ luôn trường hợp người dùng thả nhầm file giọng vào thư mục assets/ hoặc colab_factory/assets/voice_samples/
-            if Path(voice_samples_dir).name == "voice_samples":
-                search_dirs.append(Path(voice_samples_dir).parent)
-        mod_assets = Path(__file__).resolve().parents[1] / "assets"
-        for extra_d in (mod_assets / "voice_samples", mod_assets):
-            if extra_d not in search_dirs:
-                search_dirs.append(extra_d)
-
-        spec_lower = spec.lower()
-        spec_stem_lower = Path(spec).stem.lower()
-        for sdir in search_dirs:
-            if not sdir.exists():
-                continue
-            direct = sdir / spec
-            if direct.exists() and direct.is_file():
-                name = f"clone_{direct.stem.lower()}"
-                self.register_voice_clone(name, direct)
-                return name, self.registered_clones[name]
-            for f in sorted(sdir.iterdir()):
-                if not f.is_file() or f.suffix.lower() not in audio_exts:
-                    continue
-                if f.name.lower() == spec_lower or f.stem.lower() == spec_stem_lower:
-                    name = f"clone_{f.stem.lower()}"
-                    self.register_voice_clone(name, f)
-                    return name, self.registered_clones[name]
-
-        # Nếu người dùng gõ rõ đuôi file âm thanh nhưng không thấy file nào -> báo lỗi rõ đường dẫn thay vì đẩy tên file vào preset!
-        if Path(spec).suffix.lower() in audio_exts:
-            avail = []
-            for sdir in search_dirs:
-                if sdir.exists():
-                    avail.extend(f"{sdir.name}/{f.name}" for f in sorted(sdir.iterdir()) if f.is_file() and f.suffix.lower() in audio_exts)
-            raise FileNotFoundError(
-                f"Không tìm thấy file giọng ngoài '{spec}' trong '{voice_samples_dir}'. "
-                f"Hãy tải file vào đúng thư mục assets/voice_samples/ (hiện thấy: {avail or 'chưa có file âm thanh nào'})."
-            )
-        return spec, None
+            candidate = voice_samples_dir / voice_spec
+            if candidate.exists() and candidate.is_file():
+                name = f"clone_{candidate.stem}"
+                self.register_voice_clone(name, candidate)
+                return name, str(candidate)
+        return voice_spec, None
 
     def synth_batch_to_files(
         self,
